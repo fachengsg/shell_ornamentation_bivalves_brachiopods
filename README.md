@@ -1,18 +1,37 @@
-## Reproducible workflow (how to run)
-
-This repository contains the complete R workflow used to: (i) define the study domain and regional biogeographic partitions, (ii) download and taxonomically harmonise OBIS occurrence records against WoRMS, (iii) mitigate spatial sampling biases via 0.01° grid-cell deduplication and H3 discrete global grid aggregation, (iv) integrate high-resolution environmental predictors (Bio-ORACLE v2.0), (v) fit assemblage-level Generalized Additive Models (GAMs) and Beta regressions to evaluate environmental drivers, and (vi) rigorously test and control for fine-scale spatial autocorrelation (SAC) using Residual Autocovariate (RAC) models to generate all macroecological maps and statistical results reported in the manuscript.
-
-### Run order (scripts)
-Run scripts in numerical order:
-
-1. `01_define_study_areas_map.R` — Define study domain, regional partitions (Mediterranean, Atl-North, Atl-South).
-2. `02_raw_data_scrape.R` — Download OBIS occurrences for target clades and study domain (via `robis` / OBIS API).
-3. `03_data_cleaning.R` — Standardise species names using WoRMS; remove unmatched names; keep binomial/trinomial only, 0.01° × 0.01° thinning, K80.
-4. `04_data_integration.R` — Traits + Filtering + Environmental Extraction.
-5. `05_Exploratory_Data_Analysis.R` — Summarise taxonomic and spatial coverage; conduct predictor diagnostics and multicollinearity checks (Spearman's ρ and VIF) for the environmental variables.
-6. `06_Spatial_synthesis.R` — Aggregate occurrence records into the H3 discrete global grid system (resolution 4) to map large-scale spatial gradients of ornamentation prevalence.
-7. `07_Binomial_GAM_Beta.R` — Fit assemblage-level binomial Generalized Additive Models (GAMs) and complementary Beta regression models; perform deviance partitioning to assess variable importance; compute and visualise marginal effects for temperature and depth.
-8. `08_Ornamental_Trend_Morphotype.R` — Analyse raw, unadjusted species- and occurrence-level proportions along environmental gradients; map the continuous ecological turnover of specific bivalve morphotypes (e.g., smooth vs. spinose/cancellate).
-9. `09_Spatial_Autocorrelation.R` — Assess fine-scale spatial clustering using global Moran’s I; construct and evaluate Residual Autocovariate (RAC) GAMs to ensure that the core environmental signals are statistically robust to spatial autocorrelation
-
-> Tip: Script names may differ slightly between versions; the intended execution order is always **01 → 09**.
+Shell ornamentation in bivalves and brachiopods
+R workflow for comparing shell ornamentation–environment relationships in ecologically matched marine bivalves and brachiopods from the Mediterranean and eastern Atlantic. The analyses distinguish species-level environmental associations from patterns in recorded spatial assemblages, with seafloor temperature and water depth as the primary environmental predictors.
+R scripts
+Run the scripts in numerical order from the repository root.
+Script	Purpose
+`01_define_study_areas.R`	Defines the study regions and geographic exclusion.
+`02_download_obis_occurrences.R`	Retrieves and caches OBIS occurrence records by region and clade.
+`03_clean_obis_occurrences.R`	Cleans occurrence records and validates geographic coordinates.
+`04_screen_species_and_match_ecology.R`	Applies K90 screening to bivalves, checks taxonomy against WoRMS, and selects epifaunal, non-mobile suspension feeders with validated ornamentation codes.
+`05_prepare_matched_species_cells.R`	Constructs the species–0.01° grid-cell dataset and summarises the matched species pool.
+`06_spatial_synthesis_all_occupied.R`	Summarises spatial coverage and ornamentation prevalence before environmental screening.
+`07_extract_environment.R`	Prepares Bio-ORACLE environmental values, coastline distance and spatial coverage diagnostics.
+`08_species_environment_models.R`	Fits species-level binomial GLMs and evaluates model sensitivity.
+`09_assemblage_environment_patterns.R`	Describes ornamentation prevalence and environmental associations across H3 assemblages.
+`10_assemblage_inference.R`	Evaluates associations using species-label permutations and spatial randomization, with spatial and species-influence diagnostics.
+`11_environmental_contributions.R`	Compares environmental models and assesses held-out predictive performance using family and spatial cross-validation.
+`12_cross_clade_scale_synthesis.R`	Synthesises cross-clade and cross-scale patterns, including paired spatial comparisons and occupancy effects.
+`13_manuscript_figures_tables_aligned.R`	Generates manuscript results figures and tables, including supplementary materials, without refitting models. The conceptual Figure 1 is prepared separately.
+Data sources
+OBIS: marine occurrence records.
+WoRMS: taxonomic name validation.
+Bio-ORACLE: marine environmental layers, accessed via `sdmpredictors` (v2-series layer codes are specified in Script 07).
+GSHHG: coastline data (v2.3.7).
+`Ornamentation_species_master_K90_reviewed_20261027.xlsx`: compiled species-level taxonomy, ecology and shell ornamentation data. Place this workbook in `inputs/` or the repository root.
+Reproducibility
+Install the required R packages before running the workflow:
+```r
+install.packages(c(
+  "data.table", "sf", "s2", "raster", "h3jsr", "readxl",
+  "robis", "worrms", "sdmpredictors", "brglm2",
+  "detectseparation", "ggplot2", "patchwork",
+  "rnaturalearth", "scales"
+))
+```
+For exact reproduction of the manuscript, use the original data snapshot, cached OBIS and WoRMS queries, archived environmental grid, corresponding Bio-ORACLE rasters and GSHHG archive, and matching R package versions. Retain the original relative paths (`outputs/cache/`, `cache/bio_oracle/`, `cache/gshhg/` and `outputs/`). Downloads and new environmental extractions are disabled by default to protect the archived dataset. Enabling them to rebuild missing inputs may produce a different dataset as external databases are updated.
+Intermediate datasets and model objects are stored in `outputs/`, diagnostic figures and tables in `outputs/figures/` and `outputs/tables/`, and manuscript-ready results in `outputs/manuscript/`.
+The code and associated study-generated data are intended for permanent archival with a DOI upon manuscript acceptance.
