@@ -1,0 +1,633 @@
+# 09 | Recorded assemblages and ornamentation gradients
+# Run from the project root after 07 and 08. Inference is reserved for 10.
+
+main <- function() {
+  occ_file <- "outputs/04_matched_occurrences_for_05.rds"
+  cell_file <- "outputs/05_matched_species_cells.rds"
+  base_env_file <- "outputs/07_environment_grid_0p01.rds"
+  env_file <- "outputs/07_environment_grid_extended_0p01.rds"
+  feasibility_file <- "outputs/07b_assemblage_feasibility.rds"
+  model_file <- "outputs/08_species_environment_models.rds"
+  paths <- c(bundle = "outputs/09_descriptive_ornamentation.rds",
+             coverage = "outputs/tables/09_assemblage_qc.csv",
+             associations = "outputs/tables/09_bivariate_summary.csv",
+             trends = "outputs/figures/09_ornamentation_raw_trends.png",
+             sampling = "outputs/figures/09_sampling_relationships.png",
+             morphotypes = "outputs/figures/09_morphotype_composition.png")
+  obsolete <- "outputs/figures/09_bivalve_morphotype_composition.png"
+  RESOLUTIONS <- c(3L, 4L, 5L)
+  PRIMARY_RES <- 4L
+  THRESHOLDS <- c(1L, 2L, 3L, 5L, 10L)
+  GROUPS <- c("Bivalvia", "Brachiopoda")
+  REGIONS <- c("Mediterranean", "Atl-North", "Atl-South")
+  VARS <- c("SFT", "SST", "Depth", "Salinity", "Chlorophyll")
+  ENV <- c(VARS, "Distance_to_coast_km", "Latitude")
+  PIXELS <- paste0(VARS, "_pixel")
+  TCI_MAP <- c(a = 0L, b = 1L, c = 1L, d = 3L, e = 2L)
+  TCI_ORDER <- c("a", "b", "c", "e", "d")
+  TCI_LABELS <- c(a = "Smooth/commarginal", b = "Radial", c = "Concentric",
+                  e = "Cancellate/reticulate", d = "Spines/nodes")
+  PALETTE <- c(Bivalvia = "#237A4B", Brachiopoda = "#8753A1")
+  LINES <- c(Bivalvia = "solid", Brachiopoda = "dashed")
+  N_BINS <- 8L
+  MIN_H3_PER_BIN <- 5L
+  packages <- c("data.table", "h3jsr", "ggplot2", "patchwork")
+  missing <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
+  if (length(missing)) stop("Missing R packages: ", paste(missing, collapse = ", "))
+  suppressPackageStartupMessages(library(data.table))
+  inputs <- c(occ_file, cell_file, base_env_file, env_file, feasibility_file, model_file)
+  if (!all(file.exists(inputs))) stop("Missing inputs: ", paste(inputs[!file.exists(inputs)], collapse = ", "))
+  input_md5 <- tools::md5sum(inputs)
+  md5 <- function(f) unname(input_md5[f])
+  require_cols <- function(d, cols, label) {
+    absent <- setdiff(cols, names(d))
+    if (!nrow(d) || length(absent)) stop(label, ": empty input or missing fields: ", paste(absent, collapse = ", "))
+  }
+  same_keys <- function(a, b, cols) {
+    fsetequal(unique(a[, ..cols]), unique(b[, ..cols]))
+  }
+  med <- function(x) if (any(is.finite(x))) median(x[is.finite(x)]) else NA_real_
+  finite_min <- function(x) if (any(is.finite(x))) min(x[is.finite(x)]) else NA_real_
+  finite_max <- function(x) if (any(is.finite(x))) max(x[is.finite(x)]) else NA_real_
+  geo_keys <- c("lon_cell", "lat_cell")
+  sp_keys <- c("Group", "Accepted_name")
+  cell_keys <- c(sp_keys, geo_keys, "Region")
+  trait_cols <- c(sp_keys, "AphiaID", "Family", "Genus", "TCI", "TCI_score", "Binary_Trait", "Ecology_status")
+  hex_keys <- c("h3", "Group")
+
+  env_input <- readRDS(env_file)
+  expected_md5 <- c(species_cells = md5(cell_file), environment_grid = md5(base_env_file))
+  if (!identical(attr(env_input, "source_md5"), expected_md5)) stop("Stale 07 grid. Rerun 07.")
+  model <- readRDS(model_file)
+  previous <- readRDS(feasibility_file)
+  model_inputs <- c(cell_file, base_env_file, env_file)
+  if (!identical(model$input_md5, input_md5[model_inputs]) ||
+      !identical(model$source_md5, expected_md5)) stop("Stale 08 model bundle. Rerun 08.")
+  if (!identical(previous$source_md5, expected_md5) ||
+      !identical(previous$occurrence_md5, md5(occ_file)) ||
+      !identical(previous$extended_md5, md5(env_file))) stop("Stale spatial QC bundle. Rerun 07.")
+  if (!identical(previous$H3_version, as.character(packageVersion("h3jsr"))) ||
+      !setequal(previous$thresholds, THRESHOLDS)) stop("Spatial QC settings differ. Rerun 07 with the same H3 package.")
+  hq <- as.data.table(previous$heterogeneity)
+  if (!all(c("median_within_H3_IQR", "median_within_H3_range") %in% names(hq)) ||
+      !nrow(hq) || any(hq$median_within_H3_IQR > hq$median_within_H3_range + 1e-10, na.rm = TRUE)) {
+    stop("Invalid spatial heterogeneity QC. Use the reviewed 07.")
+  }
+  depth_limit <- model$environmental_depth_limit_m
+  if (!isTRUE(depth_limit == 1000) || !isTRUE(previous$depth_limit_m == depth_limit) ||
+      !identical(model$primary_environment_filter$require_SST, FALSE)) stop("Unexpected primary environmental filter.")
+  if (is.null(model$models$Primary)) stop("Missing primary model in 08.")
+  layer_qc <- as.data.table(attr(env_input, "native_pixel_qc"))
+  require_cols(layer_qc, c("Variable", "Native_status"), "07 layer QC")
+  if (anyDuplicated(layer_qc, by = "Variable") || !all(VARS %in% layer_qc$Variable)) stop("Invalid layer QC.")
+  verified <- setNames(layer_qc$Native_status[match(VARS, layer_qc$Variable)] == "verified", VARS)
+  if (anyNA(verified) || !all(verified)) stop("Restore the verified raster archives and rerun 07.")
+  env <- as.data.table(env_input)
+  env_cols <- c(geo_keys, "decimalLongitude", "decimalLatitude", VARS, "Distance_to_coast_km", PIXELS)
+  require_cols(env, env_cols, "07 grid")
+  if (anyDuplicated(env, by = geo_keys) || anyNA(env[, ..geo_keys]) ||
+      !all(vapply(env[, ..env_cols], is.numeric, logical(1)))) stop("Invalid 07 grid keys or values.")
+  env <- env[, ..env_cols]
+  setnames(env, c("decimalLongitude", "decimalLatitude"), c("Longitude", "Latitude"))
+  if (any(!is.finite(env$Longitude) | !is.finite(env$Latitude)) ||
+      any(!is.finite(env$Distance_to_coast_km) | env$Distance_to_coast_km < 0)) stop("Invalid grid coordinates or coast distance.")
+  for (v in VARS) {
+    ids <- env[[paste0(v, "_pixel")]]
+    ok <- is.finite(env[[v]])
+    if (verified[[v]] && (any(!is.finite(ids[ok]) | ids[ok] < 1 | ids[ok] != floor(ids[ok])) ||
+                         any(is.finite(ids[!ok])))) stop("Invalid verified pixel IDs: ", v)
+  }
+
+  cells <- as.data.table(readRDS(cell_file))
+  occ <- as.data.table(readRDS(occ_file))
+  primary_keys <- as.data.table(model$primary_valid_cells)
+  species <- as.data.table(model$species_environment)
+  require_cols(cells, c(cell_keys, trait_cols, "n_occurrences"), "05 species-cells")
+  require_cols(occ, c(cell_keys, "decimalLongitude", "decimalLatitude"), "04 occurrences")
+  require_cols(primary_keys, cell_keys, "08 primary keys")
+  require_cols(species, c(trait_cols, "n_cells", "n_occurrences"), "08 species")
+  for (dname in c("cells", "occ", "primary_keys", "species")) {
+    d <- get(dname)
+    d[, Group := as.character(Group)]
+    if ("Region" %in% names(d)) d[, Region := as.character(Region)]
+    d[, Accepted_name := as.character(Accepted_name)]
+  }
+  if (anyDuplicated(cells, by = c(sp_keys, geo_keys)) || anyDuplicated(primary_keys, by = cell_keys) ||
+      anyDuplicated(species, by = sp_keys) || anyNA(cells[, ..cell_keys]) ||
+      anyNA(occ[, ..cell_keys]) || anyNA(primary_keys[, ..cell_keys]) ||
+      !setequal(cells$Group, GROUPS) || any(!cells$Region %in% REGIONS) ||
+      any(!is.finite(cells$n_occurrences) | cells$n_occurrences < 1) ||
+      any(!is.finite(occ$decimalLongitude) | !is.finite(occ$decimalLatitude)) ||
+      any(abs(occ$decimalLongitude) > 180 | abs(occ$decimalLatitude) > 90)) stop("Invalid species-cell or occurrence input.")
+  if (any(occ$lon_cell != floor((occ$decimalLongitude + 180) / .01)) ||
+      any(occ$lat_cell != floor((occ$decimalLatitude + 90) / .01))) stop("04 coordinates disagree with grid keys.")
+  count_check <- merge(occ[, .(n_records = .N), by = cell_keys],
+                       cells[, c(cell_keys, "n_occurrences"), with = FALSE], by = cell_keys, all = TRUE)
+  if (anyNA(count_check$n_records) || anyNA(count_check$n_occurrences) ||
+      any(count_check$n_records != count_check$n_occurrences)) stop("04 and 05 counts differ.")
+  if (!same_keys(cells, env, geo_keys)) stop("05 and 07 geographic keys differ.")
+  traits <- unique(cells[, ..trait_cols])
+  if (anyDuplicated(traits, by = sp_keys) || anyDuplicated(traits, by = "AphiaID") ||
+      anyNA(traits[, .(AphiaID, TCI, TCI_score, Binary_Trait, Ecology_status)]) ||
+      any(!traits$TCI %in% names(TCI_MAP)) ||
+      any(traits$TCI_score != unname(TCI_MAP[as.character(traits$TCI)])) ||
+      any(traits$Binary_Trait != as.integer(traits$TCI_score > 0))) stop("Conflicting reviewed species traits.")
+  joined <- merge(cells, env, by = geo_keys, sort = FALSE)
+  if (nrow(joined) != nrow(cells)) stop("05/07 join failed.")
+  valid <- joined[is.finite(SFT) & is.finite(Depth) & Depth >= 0 & Depth <= depth_limit]
+  if (!same_keys(valid, primary_keys, cell_keys) || nrow(valid) != nrow(primary_keys)) stop("Primary cells differ from 08.")
+  if (!same_keys(valid, species, sp_keys) || !same_keys(unique(valid[, ..trait_cols]), species, trait_cols)) stop("Primary species or traits differ from 08.")
+  check <- merge(valid[, .(n_cells = .N, n_occurrences = sum(n_occurrences)), by = sp_keys],
+                 species[, .(Group, Accepted_name, n_cells, n_occurrences)], by = sp_keys, suffixes = c("_09", "_08"))
+  if (nrow(check) != nrow(species) || any(check$n_cells_09 != check$n_cells_08) ||
+      any(check$n_occurrences_09 != check$n_occurrences_08)) stop("Species coverage differs from 08.")
+  traits <- unique(valid[, ..trait_cols])
+  setorder(traits, Group, Accepted_name)
+  # Keep original coordinates for H3 assignment, not the representative 05 coordinates.
+  raw <- merge(occ[, c(cell_keys, "decimalLongitude", "decimalLatitude"), with = FALSE],
+               primary_keys[, ..cell_keys], by = cell_keys, sort = FALSE)
+  if (nrow(raw) != sum(valid$n_occurrences) || !same_keys(raw, valid, cell_keys)) stop("Primary occurrence reconciliation failed.")
+  raw <- merge(raw, traits, by = sp_keys, sort = FALSE)
+  if (nrow(raw) != sum(valid$n_occurrences)) stop("Trait join changed occurrence counts.")
+  raw[, geo_id := paste(lon_cell, lat_cell, sep = ":")]
+  env[, geo_id := paste(lon_cell, lat_cell, sep = ":")]
+  # The same 0.01-degree cell can intersect more than one H3 cell.
+  # Environmental values refer to the archived representative point in that cell.
+  raw <- merge(raw, env[, c("geo_id", ENV, "Longitude", PIXELS), with = FALSE], by = "geo_id", sort = FALSE)
+  if (nrow(raw) != sum(valid$n_occurrences)) stop("Occurrence environment join failed.")
+  raw[, complete_environment := Reduce(`&`, lapply(.SD, is.finite)), .SDcols = ENV]
+  setorder(raw, Group, Accepted_name, Region, lon_cell, lat_cell, decimalLongitude, decimalLatitude)
+  if (nrow(traits) != 64L || nrow(valid) != 30194L || nrow(raw) != 89917L) {
+    stop("Primary cohort differs from the fixed study snapshot.")
+  }
+  message("09 | Primary cohort: ", nrow(traits), " species; ", nrow(valid), " species-cells; ", nrow(raw), " occurrences.")
+
+  geo_stats <- function(d, by_fields) {
+    g <- unique(d[, c(by_fields, "geo_id", "complete_environment", ENV, "Longitude", PIXELS), with = FALSE])
+    g[, {
+      out <- list(n_geographic_cells = .N, n_complete_environment = sum(complete_environment), Longitude = med(Longitude))
+      for (v in ENV) {
+        x <- get(v); ok <- is.finite(x); z <- x[ok]
+        out[[v]] <- med(z)
+        out[[paste0(v, "_n_valid")]] <- length(z)
+        out[[paste0(v, "_min")]] <- finite_min(z)
+        out[[paste0(v, "_max")]] <- finite_max(z)
+        # IQR and range use the same minimum of two occupied cells.
+        out[[paste0(v, "_IQR")]] <- if (length(z) >= 2L) IQR(z) else NA_real_
+        out[[paste0(v, "_range")]] <- if (length(z) >= 2L) diff(range(z)) else NA_real_
+        if (v %in% VARS) {
+          ids <- get(paste0(v, "_pixel"))
+          out[[paste0(v, "_n_pixels")]] <- if (verified[[v]]) uniqueN(ids[ok & is.finite(ids)]) else NA_integer_
+          out[[paste0(v, "_native_median")]] <- if (verified[[v]]) med(z[!duplicated(ids[ok])]) else NA_real_
+        }
+      }
+      out
+    }, by = by_fields]
+  }
+  incidence_stats <- function(d, by_fields) {
+    inc <- unique(d[, unique(c(by_fields, trait_cols)), with = FALSE])
+    out <- inc[, {
+      counts <- tabulate(match(TCI, TCI_ORDER), nbins = length(TCI_ORDER))
+      names(counts) <- TCI_ORDER
+      c(list(n_species = .N, n_ornamented = sum(Binary_Trait), n_nonornamented = .N - sum(Binary_Trait),
+             proportion_ornamented = mean(Binary_Trait), mean_TCI = mean(TCI_score),
+             dominant_morphotype = paste(sort(names(counts)[counts == max(counts)]), collapse = ";")),
+        setNames(as.list(counts), paste0("n_TCI_", names(counts))),
+        setNames(as.list(counts / .N), paste0("p_TCI_", names(counts))))
+    }, by = by_fields]
+    list(incidence = inc, stats = out)
+  }
+  summarize_hex <- function(d, by_fields) {
+    x <- incidence_stats(d, by_fields)
+    rec <- d[, .(n_occurrences = .N, n_regions = uniqueN(Region), Regions = paste(sort(unique(Region)), collapse = ";")), by = by_fields]
+    x$stats <- merge(x$stats, rec, by = by_fields, sort = FALSE)
+    x$stats <- merge(x$stats, geo_stats(d, by_fields), by = by_fields, sort = FALSE)
+    x
+  }
+  region_stats <- function(d) {
+    by_fields <- c(hex_keys, "Region")
+    x <- incidence_stats(d, by_fields)
+    rec <- d[, .(n_occurrences = .N), by = by_fields]
+    x$stats <- merge(x$stats, rec, by = by_fields, sort = FALSE)
+    x$stats <- merge(x$stats, geo_stats(d, by_fields), by = by_fields, sort = FALSE)
+    x
+  }
+  matrix_for_group <- function(inc, stats, clade) {
+    ids <- sort(stats[Group == clade, h3])
+    spp <- sort(traits[Group == clade, Accepted_name])
+    z <- inc[Group == clade]
+    m <- matrix(0L, nrow = length(ids), ncol = length(spp), dimnames = list(ids, spp))
+    m[cbind(match(z$h3, ids), match(z$Accepted_name, spp))] <- 1L
+    check <- stats[Group == clade][match(ids, h3)]
+    t <- traits[Group == clade][match(spp, Accepted_name)]
+    if (!all(rowSums(m) == check$n_species) || !all(drop(m %*% t$Binary_Trait) == check$n_ornamented)) stop("Incidence matrix failed QC.")
+    m
+  }
+  compare_previous <- function(x, prior, fields, by_fields, label) {
+    if (is.null(prior)) stop("Missing 07b result: ", label)
+    prior <- as.data.table(prior)
+    require_cols(prior, c(by_fields, fields), label)
+    if (anyDuplicated(x, by = by_fields) || anyDuplicated(prior, by = by_fields) || !same_keys(x, prior, by_fields)) stop("07b keys disagree: ", label)
+    a <- copy(x[, c(by_fields, fields), with = FALSE]); b <- copy(prior[, c(by_fields, fields), with = FALSE])
+    setorderv(a, by_fields); setorderv(b, by_fields)
+    for (v in fields) if (!isTRUE(all.equal(a[[v]], b[[v]], tolerance = 1e-10, check.attributes = FALSE))) stop("07b values disagree: ", label, " / ", v)
+  }
+  results <- list(); qc_rows <- list(); tci_restricted <- NULL
+  for (res in RESOLUTIONS) {
+    message("09 | H3 resolution ", res)
+    raw[, h3 := as.character(h3jsr::point_to_cell(as.matrix(raw[, .(decimalLongitude, decimalLatitude)]), res = res))]
+    if (anyNA(raw$h3) || any(!nzchar(raw$h3))) stop("H3 assignment failed.")
+    x <- summarize_hex(raw, hex_keys)
+    st <- x$stats; inc <- x$incidence
+    setorder(st, Group, h3); setorder(inc, Group, h3, Accepted_name)
+    if (sum(st$n_occurrences) != nrow(raw) || any(st$n_species < 1L) ||
+        any(st$n_ornamented + st$n_nonornamented != st$n_species) ||
+        any(rowSums(st[, paste0("n_TCI_", TCI_ORDER), with = FALSE]) != st$n_species)) stop("H3 summary failed QC.")
+    for (k in THRESHOLDS) st[, (paste0("richness_ge", k)) := n_species >= k]
+    prior <- previous$results[[paste0("Core_1000m_", res)]]
+    compare_previous(inc, prior$incidence, c("Binary_Trait", "TCI", "TCI_score"), c(hex_keys, "Accepted_name"), "incidence")
+    compare_previous(st, prior$assemblages, c("n_species", "n_ornamented", "n_occurrences", "proportion_ornamented", "mean_TCI", "n_geographic_cells", ENV, paste0(VARS, "_n_pixels"), paste0(ENV, "_IQR"), paste0(ENV, "_range")), hex_keys, "assemblages")
+    geo <- unique(raw[, .(h3, Group, geo_id, lon_cell, lat_cell)])
+    geo_region <- unique(raw[, .(h3, Group, Region, geo_id, lon_cell, lat_cell)])
+    species_geo <- raw[, .(n_occurrences = .N), by = .(h3, Group, Accepted_name, Region, geo_id)]
+    if (sum(species_geo$n_occurrences) != nrow(raw)) stop("Species-geographic links disagree.")
+    pooled <- geo_stats(raw, "h3")
+    shared <- geo[, .(n_groups = uniqueN(Group)), by = .(h3, geo_id, lon_cell, lat_cell)][n_groups == 2L]
+    shared[, n_groups := NULL]
+    shared_species_geo <- merge(species_geo, shared[, .(h3, geo_id)], by = c("h3", "geo_id"), sort = FALSE)
+    shared_incidence <- unique(shared_species_geo[, .(h3, Group, Accepted_name)])
+    shared_env <- merge(shared, env[, c("geo_id", ENV, "Longitude", PIXELS), with = FALSE], by = "geo_id", sort = FALSE)
+    shared_env[, complete_environment := Reduce(`&`, lapply(.SD, is.finite)), .SDcols = ENV]
+    shared_summary <- if (nrow(shared_env)) geo_stats(shared_env, "h3") else data.table(h3 = character(), n_geographic_cells = integer())
+    b <- copy(st[Group == GROUPS[1L]]); a <- copy(st[Group == GROUPS[2L]])
+    b[, Group := NULL]; a[, Group := NULL]
+    paired <- merge(b, a, by = "h3", suffixes = c("_Bivalvia", "_Brachiopoda"))
+    shared_counts <- shared[, .(n_shared_0p01 = .N), by = h3]
+    paired <- merge(paired, shared_counts, by = "h3", all.x = TRUE)
+    paired[is.na(n_shared_0p01), n_shared_0p01 := 0L]
+    paired[, delta_prevalence := proportion_ornamented_Bivalvia - proportion_ornamented_Brachiopoda]
+    for (v in ENV) {
+      paired[, (paste0(v, "_range_overlap")) := pmax(get(paste0(v, "_min_Bivalvia")), get(paste0(v, "_min_Brachiopoda"))) <= pmin(get(paste0(v, "_max_Bivalvia")), get(paste0(v, "_max_Brachiopoda")))]
+      paired[, (paste0(v, "_median_difference")) := get(paste0(v, "_Bivalvia")) - get(paste0(v, "_Brachiopoda"))]
+    }
+    compare_previous(paired, prior$paired, c("n_shared_0p01", "delta_prevalence"), "h3", "paired H3")
+    regional <- region_stats(raw)
+    if (sum(regional$stats$n_occurrences) != nrow(raw)) stop("Regional occurrence counts disagree.")
+    split_geo <- unique(geo[, .(geo_id, h3)])[, .(n_H3 = .N), by = geo_id][n_H3 > 1L]
+    for (k in THRESHOLDS) {
+      p <- paired[n_species_Bivalvia >= k & n_species_Brachiopoda >= k]
+      for (clade in GROUPS) {
+        z <- st[Group == clade]
+        keep <- z[n_species >= k]
+        qi <- data.table(Resolution = res, Group = clade, Min_species = k,
+                         n_occupied_H3 = nrow(z), n_H3_meeting_threshold = nrow(keep),
+                         n_single_species = sum(z$n_species == 1L), median_richness = med(z$n_species),
+                         n_paired_H3 = nrow(p), n_paired_shared_0p01 = sum(p$n_shared_0p01 > 0L),
+                         n_split_geographic_cells = nrow(split_geo),
+                         n_species_H3_incidences = sum(keep$n_species),
+                         n_occurrences = sum(keep$n_occurrences),
+                         mean_cell_prevalence = if (nrow(keep)) mean(keep$proportion_ornamented) else NA_real_,
+                         incidence_prevalence = if (nrow(keep)) sum(keep$n_ornamented) / sum(keep$n_species) else NA_real_)
+        qc_rows[[length(qc_rows) + 1L]] <- qi
+      }
+    }
+    # Repeat the core descriptive analysis using only TCI 0 and 1 species.
+    if (res == PRIMARY_RES) {
+      tci_restricted <- summarize_hex(raw[TCI_score <= 1L], hex_keys)
+      if (!nrow(tci_restricted$stats)) stop("Empty TCI 0-1 cohort.")
+      expected_tci <- unique(traits[TCI_score <= 1L, ..sp_keys])
+      if (!same_keys(tci_restricted$incidence, expected_tci, sp_keys)) stop("TCI 0-1 species mismatch.")
+    }
+    # H3-level incidence is the unit for species permutations in 10.
+    matrices <- setNames(lapply(GROUPS, function(g) matrix_for_group(inc, st, g)), GROUPS)
+    results[[as.character(res)]] <- list(assemblages = st, incidence = inc, incidence_matrices = matrices,
+      geographic_cells = geo, regional_geographic_cells = geo_region, species_geographic_cells = species_geo, pooled_environment = pooled,
+      paired = paired, shared_geographic_cells = shared, shared_incidence = shared_incidence, shared_environment = shared_summary,
+      regional_assemblages = regional$stats, regional_incidence = regional$incidence,
+      split_geographic_cells = split_geo)
+  }
+  coverage <- rbindlist(qc_rows)
+  pc <- previous$coverage[Scope == "Core_1000m"]
+  compare_previous(coverage, pc, c("n_occupied_H3", "n_H3_meeting_threshold", "n_paired_H3", "n_paired_shared_0p01"), c("Resolution", "Group", "Min_species"), "coverage")
+
+  # Check the spatial footprint of the fixed primary dataset.
+  reference_H3 <- data.table(Resolution = rep(RESOLUTIONS, each = 2L),
+    Group = rep(GROUPS, times = length(RESOLUTIONS)),
+    n_occupied_H3 = c(387L, 153L, 1199L, 323L, 3139L, 539L),
+    n_paired_H3 = rep(c(131L, 243L, 363L), each = 2L),
+    n_paired_shared_0p01 = rep(c(80L, 162L, 267L), each = 2L))
+  compare_previous(coverage[Min_species == 1L], reference_H3,
+    c("n_occupied_H3", "n_paired_H3", "n_paired_shared_0p01"),
+    c("Resolution", "Group"), "fixed study H3 counts")
+
+  # Region-specific H3 summaries use only records from that region.
+  # A boundary H3 can occur in more than one regional panel.
+  reg <- results[[as.character(PRIMARY_RES)]]$regional_assemblages
+  region_summary <- reg[, .(n_H3 = .N, n_incidences = sum(n_species), n_ornamented = sum(n_ornamented),
+                           mean_cell_prevalence = mean(proportion_ornamented),
+                           incidence_prevalence = sum(n_ornamented) / sum(n_species)), by = .(Group, Region)]
+  # Regional species pools retain the original unique-species denominator.
+  region_traits <- unique(raw[, c("Region", trait_cols), with = FALSE])
+  pooled_traits <- copy(traits); pooled_traits[, Region := "All"]
+  regional_species <- rbindlist(list(region_traits, pooled_traits), use.names = TRUE)
+  morph <- regional_species[, .(n_species = .N), by = .(Group, Region, TCI)]
+  morph[, total_species := sum(n_species), by = .(Group, Region)]
+  morph[, proportion := n_species / total_species]
+  morph[, `:=`(Region = factor(Region, levels = c("All", REGIONS)), TCI = factor(TCI, levels = TCI_ORDER))]
+
+  # Shared, equally spaced bins on the plotting scale; no fitted model or p-values.
+  # Each H3 contributes once to the cell mean, and once per species to the incidence mean.
+  sample_vars <- c("n_species", "n_occurrences", "n_ornamented", "SFT_n_pixels", "Depth_n_pixels", "n_geographic_cells")
+  log_vars <- c("Depth", "Chlorophyll", "Distance_to_coast_km", sample_vars)
+  transform_x <- function(x, v) {
+    if (v %in% log_vars) { x[is.finite(x) & x < 0] <- NA_real_; log1p(x) } else x
+  }
+  x_labels <- c(SFT = "Seafloor temperature (°C)", SST = "Sea-surface temperature (°C)",
+                Depth = "Depth (m)", Salinity = "Bottom salinity", Chlorophyll = "Surface chlorophyll-a (mg/m³)",
+                Distance_to_coast_km = "Distance to coast (km)", Latitude = "Latitude (°N)",
+                n_species = "Recorded species richness", n_occurrences = "Occurrence count",
+                n_ornamented = "Ornamented species richness", SFT_n_pixels = "Native SFT pixels",
+                Depth_n_pixels = "Native depth pixels", n_geographic_cells = "Occupied 0.01° cells")
+  pair_stat <- function(x, y) {
+    ok <- is.finite(x) & is.finite(y)
+    n <- sum(ok)
+    rho <- if (n >= 3L && uniqueN(x[ok]) > 1L && uniqueN(y[ok]) > 1L) cor(x[ok], y[ok], method = "spearman") else NA_real_
+    list(n_pairs = n, rho = rho)
+  }
+  # Compare TCI subsets with both recomputed and fixed environmental summaries.
+  full_h3 <- results[[as.character(PRIMARY_RES)]]$assemblages
+  restricted_h3 <- tci_restricted$stats
+  retained_h3 <- full_h3[restricted_h3[, ..hex_keys], on = hex_keys, nomatch = 0L]
+  if (nrow(retained_h3) != nrow(restricted_h3)) stop("TCI 0-1 H3 matching failed.")
+  fixed_h3 <- copy(restricted_h3)
+  fixed_env <- retained_h3[, c(hex_keys, "SFT", "Depth"), with = FALSE]
+  fixed_h3[fixed_env, on = hex_keys, `:=`(SFT = i.SFT, Depth = i.Depth)]
+  tci_sets <- list(Full = full_h3, Full_same_H3 = retained_h3,
+                   TCI_0_1_fixed_environment = fixed_h3, TCI_0_1 = restricted_h3)
+  tci_summary <- rbindlist(lapply(names(tci_sets), function(label) {
+    z <- tci_sets[[label]]
+    rbindlist(lapply(GROUPS, function(g) {
+      d <- z[Group == g]
+      rbindlist(lapply(c("SFT", "Depth"), function(v) {
+        a <- pair_stat(d[[v]], d$proportion_ornamented)
+        data.table(Scope = label, Resolution = PRIMARY_RES, Group = g, Variable = v,
+          n_H3 = nrow(d), n_pairs = a$n_pairs, n_incidences = sum(d$n_species),
+          mean_cell_prevalence = if (nrow(d)) mean(d$proportion_ornamented) else NA_real_,
+          incidence_prevalence = if (nrow(d)) sum(d$n_ornamented)/sum(d$n_species) else NA_real_,
+          rho = a$rho)
+      }))
+    }))
+  }))
+  # Brachiopods have only TCI 0 and 1 in the fixed primary cohort.
+  for (v in c("SFT", "Depth")) {
+    a <- tci_summary[Group == "Brachiopoda" & Variable == v]
+    if (uniqueN(a$n_H3) != 1L || uniqueN(a$n_incidences) != 1L ||
+        diff(range(a$mean_cell_prevalence)) > 1e-10 || diff(range(a$rho)) > 1e-10) {
+      stop("TCI sensitivity unexpectedly changed brachiopods.")
+    }
+  }
+
+  # Occupancy explains the change from species to incidence weighting.
+  occupancy <- rbindlist(lapply(RESOLUTIONS, function(res) {
+    x <- results[[as.character(res)]]$incidence
+    x[, .(n_H3_occupied = uniqueN(h3)), by = .(Group, Accepted_name, Binary_Trait)][, Resolution := res][]
+  }))
+  occupancy_summary <- occupancy[, .(n_species = .N, mean_occupancy = mean(n_H3_occupied),
+    median_occupancy = median(n_H3_occupied)), by = .(Resolution, Group, Binary_Trait)]
+  occupancy_shift <- occupancy[, .(species_prevalence = mean(Binary_Trait),
+    incidence_prevalence = weighted.mean(Binary_Trait, n_H3_occupied),
+    occupancy_covariance_term = mean((Binary_Trait - mean(Binary_Trait)) *
+      (n_H3_occupied - mean(n_H3_occupied)))/mean(n_H3_occupied)), by = .(Resolution, Group)]
+  cell_shift <- rbindlist(lapply(RESOLUTIONS, function(res) {
+    z <- results[[as.character(res)]]$assemblages
+    z[, .(equal_H3_prevalence = mean(proportion_ornamented),
+      incidence_check = weighted.mean(proportion_ornamented, n_species),
+      richness_covariance_term = mean((n_species - mean(n_species)) *
+        (proportion_ornamented - mean(proportion_ornamented)))/mean(n_species)), by = Group][, Resolution := res][]
+  }))
+  occupancy_shift <- merge(occupancy_shift, cell_shift, by = c("Resolution", "Group"))
+  if (any(abs(occupancy_shift$incidence_prevalence - occupancy_shift$species_prevalence -
+              occupancy_shift$occupancy_covariance_term) > 1e-10) ||
+      any(abs(occupancy_shift$incidence_prevalence - occupancy_shift$incidence_check) > 1e-10) ||
+      any(abs(occupancy_shift$incidence_prevalence - occupancy_shift$equal_H3_prevalence -
+              occupancy_shift$richness_covariance_term) > 1e-10)) stop("Occupancy weighting check failed.")
+
+  association_rows <- list(); bin_rows <- list(); break_rows <- list()
+  for (res in RESOLUTIONS) {
+    st <- results[[as.character(res)]]$assemblages
+    for (v in c(ENV, sample_vars)) {
+      xx <- transform_x(st[[v]], v)
+      rg <- if (any(is.finite(xx))) range(xx[is.finite(xx)]) else c(NA_real_, NA_real_)
+      breaks <- if (all(is.finite(rg)) && diff(rg) > 0) seq(rg[1], rg[2], length.out = N_BINS + 1L) else numeric()
+      if (length(breaks)) break_rows[[length(break_rows) + 1L]] <- data.table(Resolution = res, Variable = v, bin = seq_len(N_BINS), x_min = head(breaks, -1L), x_max = tail(breaks, -1L))
+      for (k in THRESHOLDS) {
+        for (clade in GROUPS) {
+          d <- st[Group == clade & n_species >= k]
+          s <- pair_stat(d[[v]], d$proportion_ornamented)
+          association_rows[[length(association_rows) + 1L]] <- data.table(Resolution = res, Group = clade, Min_species = k,
+            Variable = v, Response = "proportion_ornamented", n_H3 = nrow(d), n_pairs = s$n_pairs, spearman_rho = s$rho,
+            x_min = finite_min(d[[v]]), x_max = finite_max(d[[v]]))
+          if (length(breaks) && nrow(d)) {
+            d[, x := transform_x(get(v), v)]
+            d <- d[is.finite(x)]
+            if (nrow(d)) {
+              d[, bin := cut(x, breaks = breaks, include.lowest = TRUE, labels = FALSE)]
+              if (anyNA(d$bin)) stop("Environmental binning failed: ", v)
+              z <- d[, .(n_H3 = .N, n_species_H3 = sum(n_species), n_ornamented = sum(n_ornamented),
+                         x = median(x), cell_mean = mean(proportion_ornamented), incidence_mean = sum(n_ornamented) / sum(n_species)), by = bin]
+              z[, `:=`(Resolution = res, Group = clade, Min_species = k, Variable = v,
+                        x_mid = (breaks[bin] + breaks[bin + 1L]) / 2, plotted = n_H3 >= MIN_H3_PER_BIN)]
+              bin_rows[[length(bin_rows) + 1L]] <- z
+            }
+          }
+        }
+      }
+    }
+    for (k in THRESHOLDS) for (clade in GROUPS) {
+      d <- st[Group == clade & n_species >= k]
+      s <- pair_stat(d$n_occurrences, d$n_species)
+      association_rows[[length(association_rows) + 1L]] <- data.table(Resolution = res, Group = clade, Min_species = k,
+        Variable = "n_occurrences", Response = "n_species", n_H3 = nrow(d), n_pairs = s$n_pairs, spearman_rho = s$rho,
+        x_min = finite_min(d$n_occurrences), x_max = finite_max(d$n_occurrences))
+    }
+  }
+  associations <- rbindlist(association_rows)
+  bins <- rbindlist(bin_rows, fill = TRUE)
+  bin_breaks <- rbindlist(break_rows)
+  bin_breaks[, `:=`(raw_min = ifelse(Variable %in% log_vars, expm1(x_min), x_min),
+                   raw_max = ifelse(Variable %in% log_vars, expm1(x_max), x_max))]
+  # Keep the two original species and species-cell bin summaries for comparison.
+  legacy_width <- c(SFT = 2, Depth = 100)
+  legacy_bins <- rbindlist(lapply(c("All", REGIONS), function(r) {
+    d <- if (r == "All") copy(valid) else copy(valid[Region == r])
+    rbindlist(lapply(names(legacy_width), function(v) {
+      z <- copy(d)
+      z[, Bin := floor(get(v) / legacy_width[[v]]) * legacy_width[[v]]]
+      sp <- unique(z[, .(Group, Accepted_name, Binary_Trait, Bin)])
+      a <- sp[, .(n_units = .N, n_species = .N, n_ornamented = sum(Binary_Trait)), by = .(Group, Bin)]
+      b <- z[, .(n_units = .N, n_species = uniqueN(Accepted_name), n_ornamented = sum(Binary_Trait)), by = .(Group, Bin)]
+      a[, Level := "Unique species"]; b[, Level := "Occupied species-cells"]
+      out <- rbindlist(list(a, b))
+      out[, `:=`(Variable = v, Region = r, proportion = n_ornamented / n_units, plotted = n_species >= 5L)]
+      out
+    }))
+  }))
+  setorder(legacy_bins, Region, Variable, Level, Group, Bin)
+
+  # Compare regional and pooled morphotype composition under three denominators.
+  morph_h3 <- function(z, scope_region) {
+    rbindlist(lapply(TCI_ORDER, function(code) {
+      if (scope_region == "All") {
+        a <- z[, .(n_H3 = .N, n_incidences = sum(n_species),
+                   n_morph = sum(get(paste0("n_TCI_", code))),
+                   cell_mean = mean(get(paste0("p_TCI_", code)))), by = Group]
+        a[, Region := "All"]
+      } else {
+        a <- z[, .(n_H3 = .N, n_incidences = sum(n_species),
+                   n_morph = sum(get(paste0("n_TCI_", code))),
+                   cell_mean = mean(get(paste0("p_TCI_", code)))), by = .(Group, Region)]
+      }
+      a[, `:=`(TCI = code, incidence_mean = n_morph / n_incidences)]
+      a
+    }), use.names = TRUE)
+  }
+  for (res in RESOLUTIONS) {
+    label <- as.character(res)
+    h <- results[[label]]
+    h$morphotype_summary <- rbindlist(list(morph_h3(h$assemblages, "All"), morph_h3(h$regional_assemblages, "Regional")), use.names = TRUE)
+    results[[label]] <- h
+  }
+  primary <- results[[as.character(PRIMARY_RES)]]
+  plot_data <- copy(primary$assemblages)
+  plot_data[, Group := factor(Group, levels = GROUPS)]
+  plot_bins <- bins[Resolution == PRIMARY_RES & Min_species == 1L]
+  plot_bins[, Group := factor(Group, levels = GROUPS)]
+  pct <- function(x) paste0(round(100 * x), "%")
+  theme_common <- ggplot2::theme_classic(base_size = 11, base_family = "sans") +
+    ggplot2::theme(legend.position = "bottom", plot.tag = ggplot2::element_text(face = "bold"),
+                   axis.title = ggplot2::element_text(size = 10), axis.text = ggplot2::element_text(size = 9))
+  scale_col <- function() ggplot2::scale_colour_manual(values = PALETTE, limits = GROUPS, drop = FALSE, name = NULL)
+  scale_line <- function() ggplot2::scale_linetype_manual(values = LINES, limits = GROUPS, drop = FALSE, name = NULL)
+  scale_prop <- function() ggplot2::scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, .25), labels = pct,
+                                                      expand = ggplot2::expansion(mult = .04))
+  x_scale <- function(v) {
+    if (v %in% log_vars) {
+      ggplot2::scale_x_continuous(labels = function(x) format(signif(expm1(x), 3), trim = TRUE, scientific = FALSE))
+    } else ggplot2::scale_x_continuous()
+  }
+  panel <- function(v, show_lines = TRUE) {
+    z <- copy(plot_data)
+    z[, x := transform_x(get(v), v)]
+    z <- z[is.finite(x)]
+    b <- copy(plot_bins[Variable == v & plotted == TRUE])
+    setorder(b, Group, bin)
+    # Do not connect non-adjacent bins or extrapolate beyond observed data.
+    if (nrow(b)) b[, run := cumsum(c(TRUE, diff(bin) != 1L)), by = Group]
+    p <- ggplot2::ggplot(z, ggplot2::aes(x, proportion_ornamented, colour = Group)) +
+      ggplot2::geom_point(ggplot2::aes(size = n_species), alpha = .20) +
+      ggplot2::scale_size_continuous(name = "Recorded species", range = c(.7, 2.7), breaks = c(1, 3, 5, 10), limits = c(1, max(plot_data$n_species))) +
+      ggplot2::geom_rug(sides = "b", alpha = .13, length = grid::unit(.025, "npc"), show.legend = FALSE) +
+      scale_col() + scale_line() + scale_prop() + x_scale(v) +
+      ggplot2::labs(x = paste0(x_labels[[v]], if (v %in% log_vars) " (log1p scale)" else ""), y = "Ornamented species") + theme_common
+    if (show_lines && nrow(b)) {
+      p <- p + ggplot2::geom_line(data = b, ggplot2::aes(x, cell_mean, colour = Group, linetype = Group, group = interaction(Group, run)), inherit.aes = FALSE, linewidth = .85) +
+        ggplot2::geom_point(data = b, ggplot2::aes(x, cell_mean, colour = Group), inherit.aes = FALSE, size = 2)
+    }
+    p
+  }
+  region_plot <- copy(primary$regional_assemblages)
+  region_plot[, `:=`(Group = factor(Group, levels = GROUPS), Region = factor(Region, levels = REGIONS))]
+  p_region <- ggplot2::ggplot(region_plot, ggplot2::aes(Region, proportion_ornamented, colour = Group)) +
+    ggplot2::geom_boxplot(ggplot2::aes(group = interaction(Region, Group)), width = .58, outlier.shape = NA,
+                         position = ggplot2::position_dodge(width = .72), linewidth = .55) +
+    ggplot2::geom_point(ggplot2::aes(size = n_species), alpha = .18,
+                        position = ggplot2::position_jitterdodge(jitter.width = .18, dodge.width = .72, seed = 20261027L)) +
+    ggplot2::scale_size_continuous(name = "Recorded species", range = c(.7, 2.7), breaks = c(1, 3, 5, 10), limits = c(1, max(plot_data$n_species))) +
+    scale_col() + scale_prop() + ggplot2::labs(x = "Region", y = "Ornamented species") + theme_common +
+    ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 20, hjust = 1))
+  trend_vars <- c("SFT", "SST", "Depth", "Salinity", "Chlorophyll", "Latitude", "Distance_to_coast_km")
+  trend_plot <- patchwork::wrap_plots(c(lapply(trend_vars, panel), list(p_region)), ncol = 2, guides = "collect") +
+    patchwork::plot_annotation(tag_levels = "a", caption = paste0("H3 resolution ", PRIMARY_RES, "; all recorded assemblages. Points: H3 × clade; size: recorded richness.\n",
+      "Lines: equal-H3 bin means (at least ", MIN_H3_PER_BIN, " cells per clade/bin); no inferential intervals. Regional H3 strata use records within each region."),
+      theme = ggplot2::theme(plot.caption = ggplot2::element_text(hjust = 0, size = 9)))
+  trend_plot <- trend_plot & ggplot2::theme(legend.position = "bottom", plot.tag = ggplot2::element_text(face = "bold", family = "sans"))
+
+  richness_plot <- ggplot2::ggplot(plot_data, ggplot2::aes(log1p(n_occurrences), n_species, colour = Group)) +
+    ggplot2::geom_point(alpha = .25, size = 1.4) + scale_col() + x_scale("n_occurrences") +
+    ggplot2::labs(x = "Occurrence count (log1p scale)", y = "Recorded species richness") + theme_common
+  sampling_plot <- patchwork::wrap_plots(list(panel("n_species"), panel("n_occurrences"), richness_plot,
+                                               panel("n_ornamented", FALSE), panel("SFT_n_pixels"), panel("n_geographic_cells")), ncol = 2, guides = "collect") +
+    patchwork::plot_annotation(tag_levels = "a", caption = "Descriptive sampling diagnostics. Occurrence count is not organism abundance. Ornamented richness shares the numerator of the response.",
+                               theme = ggplot2::theme(plot.caption = ggplot2::element_text(hjust = 0, size = 9)))
+  sampling_plot <- sampling_plot & ggplot2::theme(legend.position = "bottom", plot.tag = ggplot2::element_text(face = "bold", family = "sans"))
+
+  h3_morph <- primary$morphotype_summary
+  morph_long <- rbindlist(list(morph[, .(Group, Region = as.character(Region), TCI = as.character(TCI), proportion, Weighting = "Unique species")],
+    h3_morph[, .(Group, Region, TCI, proportion = cell_mean, Weighting = "Equal H3 cells")],
+    h3_morph[, .(Group, Region, TCI, proportion = incidence_mean, Weighting = "Species-H3 incidences")]), use.names = TRUE)
+  morph_long[, `:=`(Group = factor(Group, levels = GROUPS), Region = factor(Region, levels = c("All", REGIONS)),
+                     TCI = factor(TCI, levels = TCI_ORDER), Weighting = factor(Weighting, levels = c("Unique species", "Equal H3 cells", "Species-H3 incidences")))]
+  if (any(abs(morph_long[, .(total = sum(proportion)), by = .(Group, Region, Weighting)]$total - 1) > 1e-8)) stop("Morphotype proportions do not sum to one.")
+  morph_plot <- ggplot2::ggplot(morph_long, ggplot2::aes(Region, proportion, fill = TCI)) +
+    ggplot2::geom_col(width = .72, colour = "white", linewidth = .2) +
+    ggplot2::facet_grid(Weighting ~ Group) +
+    ggplot2::scale_fill_manual(values = c(a = "#BDBDBD", b = "#377EB8", c = "#E6AB02", e = "#984EA3", d = "#D95F02"),
+                               breaks = TCI_ORDER, labels = unname(TCI_LABELS[TCI_ORDER]), drop = FALSE, name = "Morphotype") +
+    scale_prop() + ggplot2::labs(x = NULL, y = "Morphotype proportion", caption = "Fixed species-level TCI coding. Regional summaries count records within each region; pooled species are deduplicated.") +
+    theme_common + ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 20, hjust = 1), strip.text = ggplot2::element_text(face = "bold"),
+                                  plot.caption = ggplot2::element_text(hjust = 0, size = 9))
+
+  bundle <- list(schema_version = "09.1", primary_resolution = PRIMARY_RES, resolutions = RESOLUTIONS,
+    primary_depth_limit_m = depth_limit, environmental_filter = model$primary_environment_filter,
+    richness_thresholds = THRESHOLDS, species_traits = traits, analysed_species = traits,
+    primary_valid_cells = primary_keys[, ..cell_keys], geographic_environment = env[geo_id %in% raw$geo_id],
+    results = results, coverage = coverage, associations = associations, bin_summary = bins,
+    bin_breaks = bin_breaks, region_summary = region_summary, morphotype_composition = morph,
+    legacy_environment_bins = legacy_bins, native_layer_qc = layer_qc,
+    tci_0_1_summary = tci_summary, tci_0_1_assemblages = restricted_h3,
+    species_occupancy = occupancy, occupancy_summary = occupancy_summary, occupancy_shift = occupancy_shift,
+    settings = list(n_bins = N_BINS, min_H3_per_plotted_bin = MIN_H3_PER_BIN,
+                    bin_x = "Median observed x within each clade/bin on plotting scale",
+                    bin_scale = setNames(ifelse(c(ENV, sample_vars) %in% log_vars, "log1p", "identity"), c(ENV, sample_vars)),
+                    legacy_bin_width = legacy_width, minimum_species_per_legacy_bin = 5L,
+                    groups = GROUPS, regions = REGIONS, tci_map = TCI_MAP, tci_labels = TCI_LABELS,
+                    geographic_coordinates = "Archived 07 representative points; pooled medians are not H3 centres", h3_assignment = "Original 04 occurrence coordinates",
+                    regional_definition = "H3-clade-region strata; pooled H3 deduplicated across regions",
+                    weighting = c("Equal H3 cells", "Species-H3 incidences", "Unique species"),
+                    inference = "Descriptive only; no independent-H3 p-values"),
+    input_md5 = input_md5, source_md5 = expected_md5,
+    package_versions = setNames(vapply(packages, function(p) as.character(packageVersion(p)), character(1)), packages),
+    session_info = sessionInfo())
+
+  # Stage results before replacing the files owned by this script.
+  for (p in paths) dir.create(dirname(p), recursive = TRUE, showWarnings = FALSE)
+  stage <- tempfile("09_stage_", tmpdir = "outputs")
+  dir.create(stage)
+  on.exit(unlink(stage, recursive = TRUE), add = TRUE)
+  tmp <- setNames(file.path(stage, basename(paths)), names(paths))
+  saveRDS(bundle, tmp[["bundle"]])
+  fwrite(coverage, tmp[["coverage"]], na = "")
+  fwrite(associations, tmp[["associations"]], na = "")
+  ggplot2::ggsave(tmp[["trends"]], trend_plot, width = 10, height = 13, dpi = 350, bg = "white")
+  ggplot2::ggsave(tmp[["sampling"]], sampling_plot, width = 10, height = 10, dpi = 350, bg = "white")
+  ggplot2::ggsave(tmp[["morphotypes"]], morph_plot, width = 10, height = 8, dpi = 350, bg = "white")
+  if (any(!file.exists(tmp)) || any(file.info(tmp)$size <= 0)) stop("Output staging failed.")
+  if (!identical(tools::md5sum(inputs), input_md5)) stop("An input changed during the run.")
+  if (!all(file.copy(tmp, paths, overwrite = TRUE)) ||
+      !identical(unname(tools::md5sum(tmp)), unname(tools::md5sum(paths)))) stop("Output replacement failed; rerun 09 before proceeding.")
+  if (file.exists(obsolete) && unlink(obsolete) != 0L) warning("Could not remove obsolete figure: ", obsolete)
+  message("09 | Primary H3 coverage and prevalence:")
+  print(coverage[Resolution == PRIMARY_RES, .(Group, Min_species, n_H3_meeting_threshold, n_paired_H3,
+        n_paired_shared_0p01, mean_cell_prevalence, incidence_prevalence)], nrows = Inf)
+  message("09 | Environmental associations (descriptive Spearman rho):")
+  print(associations[Resolution == PRIMARY_RES & Min_species == 1L & Variable %in% ENV,
+                     .(Group, Variable, n_pairs, spearman_rho)], nrows = Inf)
+  message("09 | TCI 0-1 sensitivity (descriptive only):"); print(tci_summary, nrows = Inf)
+  message("09 | Species-to-incidence and cell-to-incidence shifts:"); print(occupancy_shift)
+  message("09 | Region summaries:"); print(region_summary)
+  message("09 | Outputs:"); print(unname(paths))
+  message("09 | Completed. Use the saved incidence and geographic links in 10–12.")
+  invisible(bundle)
+}
+
+main()
