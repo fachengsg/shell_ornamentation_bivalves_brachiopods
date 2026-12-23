@@ -1,0 +1,731 @@
+# 04 | Select taxa, check names and match ecological traits
+# Run from the project root after 03. K90 is applied to bivalves only.
+
+occurrence_file <- "outputs/03_obis_occurrences_cleaned.rds"
+master_basename <- "Ornamentation_species_master_K90_reviewed_20261027.xlsx"
+species_file <- "outputs/04_validated_species_master.rds"
+analysis_file <- "outputs/04_matched_occurrences_for_05.rds"
+audit_file <- "outputs/tables/04_screening_audit.csv"
+coverage_file <- "outputs/tables/04_K90_coverage_qc.csv"
+worms_cache_file <- "outputs/cache/04_WoRMS_exact_name_cache.rds"
+
+GRID_RES_DEG <- 0.01
+K_THRESHOLD <- 0.90
+MAX_WORMS_ATTEMPTS <- 3L
+WORMS_PAUSE_SEC <- 0.2
+ALLOW_WORMS_DOWNLOADS <- FALSE
+regions <- c("Mediterranean", "Atl-North", "Atl-South")
+groups <- c("Bivalvia", "Brachiopoda")
+tci_mapping <- c(a = 0L, b = 1L, c = 1L, d = 3L, e = 2L)
+
+required_packages <- c("data.table", "readxl")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages)) {
+  stop("Missing R packages: ", paste(missing_packages, collapse = ", "))
+}
+suppressPackageStartupMessages(library(data.table))
+if (!file.exists(occurrence_file)) stop("Run script 03 first: ", occurrence_file)
+if (!is.finite(GRID_RES_DEG) || GRID_RES_DEG <= 0 ||
+    !is.finite(K_THRESHOLD) || K_THRESHOLD <= 0 || K_THRESHOLD > 1 ||
+    MAX_WORMS_ATTEMPTS < 1L || WORMS_PAUSE_SEC < 0) {
+  stop("Invalid grid, K90, or WoRMS request settings.")
+}
+
+clean_text <- function(x) {
+  x <- trimws(as.character(x))
+  x[is.na(x) | !nzchar(x)] <- NA_character_
+  x
+}
+name_key <- function(x) tolower(gsub("[[:space:]]+", " ", clean_text(x)))
+trait_key <- function(x) gsub("[^[:alnum:]]", "", name_key(x))
+
+# 1. Rank species by occupied 0.01-degree cells in each region.
+occ <- data.table::as.data.table(readRDS(occurrence_file))
+required_occ <- c("Group", "Region", "species_std",
+                  "decimalLongitude", "decimalLatitude", "Raw_row_index")
+if (!nrow(occ) || !all(required_occ %in% names(occ))) {
+  stop("Script 03 output is empty or lacks required fields.")
+}
+occ[, `:=`(Group = clean_text(Group), Region = clean_text(Region),
+           species_std = clean_text(species_std))]
+if (anyNA(occ$Raw_row_index) || anyDuplicated(occ$Raw_row_index) ||
+    anyNA(occ$Group) || anyNA(occ$Region) || anyNA(occ$species_std) ||
+    any(!occ$Group %in% groups) || any(!occ$Region %in% regions) ||
+    any(!is.finite(occ$decimalLongitude)) ||
+    any(!is.finite(occ$decimalLatitude)) ||
+    any(occ$decimalLongitude < -180 | occ$decimalLongitude > 180) ||
+    any(occ$decimalLatitude < -90 | occ$decimalLatitude > 90)) {
+  stop("Invalid clade, region, species key, or coordinates in script 03 data.")
+}
+
+occ[, `:=`(
+  lon_cell = floor((decimalLongitude + 180) / GRID_RES_DEG),
+  lat_cell = floor((decimalLatitude + 90) / GRID_RES_DEG)
+)]
+cells <- unique(occ[, .(Group, Region, species_std, lon_cell, lat_cell)])
+region_cells <- cells[, .(n_cells = .N), by = .(Group, Region, species_std)]
+region_occ <- occ[, .(n_occurrences = .N), by = .(Group, Region, species_std)]
+region_metrics <- merge(region_cells, region_occ,
+                        by = c("Group", "Region", "species_std"))
+full_species <- region_metrics[, .(
+  n_occurrences = sum(n_occurrences),
+  n_occupied_grid_cells = sum(n_cells),
+  n_regions_with_records = .N
+), by = .(Group, species_std)]
+if (!all(groups %in% full_species$Group) ||
+    anyDuplicated(full_species, by = c("Group", "species_std"))) {
+  stop("The complete species inventory failed clade or uniqueness QC.")
+}
+
+biv_regional <- data.table::copy(region_cells[Group == "Bivalvia"])
+if (!setequal(biv_regional$Region, regions)) {
+  stop("Bivalves are missing from one or more study regions.")
+}
+data.table::setorder(biv_regional, Region, -n_cells, species_std)
+biv_regional[, share_before := (cumsum(n_cells) - n_cells) / sum(n_cells),
+             by = Region]
+# Include the species that crosses the threshold; break ties by name.
+biv_regional[, in_K90 := share_before < K_THRESHOLD]
+local_k90 <- biv_regional[, .(
+  local_K90_cell_coverage = sum(n_cells[in_K90]) / sum(n_cells)
+), by = Region]
+if (any(local_k90$local_K90_cell_coverage < K_THRESHOLD - 1e-12)) {
+  stop("A regional K90 shortlist falls below the target coverage.")
+}
+k90_names <- biv_regional[in_K90 == TRUE, .(
+  K90_n_regions = .N,
+  K90_regions = paste(sort(unique(Region)), collapse = "; ")
+), by = species_std]
+selected <- data.table::copy(full_species[
+  Group == "Brachiopoda" |
+    (Group == "Bivalvia" & species_std %in% k90_names$species_std)
+])
+k90_names[, Group := "Bivalvia"]
+selected <- merge(selected, k90_names,
+                  by = c("Group", "species_std"), all.x = TRUE, sort = FALSE)
+selected[, selection_rule := data.table::fifelse(
+  Group == "Brachiopoda", "All_cleaned_species", "Regional_K90"
+)]
+if (selected[Group == "Brachiopoda", .N] !=
+    full_species[Group == "Brachiopoda", .N] ||
+    anyDuplicated(selected, by = c("Group", "species_std"))) {
+  stop("K90 must preserve all cleaned brachiopod species.")
+}
+
+# 2. Keep OBIS habitat descriptions as supporting information.
+if ("habitat" %in% names(occ)) {
+  if (is.list(occ$habitat)) {
+    stop("OBIS habitat is a list-column; inspect it before aggregation.")
+  }
+  selected_occ <- merge(
+    occ[, .(Group, species_std, habitat)],
+    selected[, .(Group, species_std)],
+    by = c("Group", "species_std"), sort = FALSE
+  )
+  selected_occ[, habitat_value := clean_text(habitat)]
+  habitat <- selected_occ[!is.na(habitat_value), .(
+    habitat_raw = paste(sort(unique(habitat_value)), collapse = " | "),
+    n_habitat_records = .N,
+    n_unique_habitat_values = data.table::uniqueN(habitat_value)
+  ), by = .(Group, species_std)]
+} else {
+  warning("The OBIS habitat field is absent; habitat_raw will be missing.")
+  habitat <- data.table::data.table(
+    Group = character(), species_std = character(),
+    habitat_raw = character(), n_habitat_records = integer(),
+    n_unique_habitat_values = integer()
+  )
+}
+selected <- merge(selected, habitat, by = c("Group", "species_std"),
+                  all.x = TRUE, sort = FALSE)
+selected[is.na(n_habitat_records), n_habitat_records := 0L]
+selected[is.na(n_unique_habitat_values), n_unique_habitat_values := 0L]
+
+# 3. Check exact names in WoRMS; do not cache failed requests.
+empty_worms <- function() {
+  data.table::data.table(
+    Group = character(), species_std = character(),
+    WoRMS_check_result = character(), WoRMS_AphiaID = character(),
+    WoRMS_valid_AphiaID = character(), WoRMS_scientificname = character(),
+    WoRMS_valid_name = character(), WoRMS_status = character(),
+    WoRMS_rank = character(), WoRMS_phylum = character(),
+    WoRMS_class = character(), WoRMS_isExtinct = character(),
+    WoRMS_checked_utc = character(), WoRMS_error = character()
+  )
+}
+new_worms_row <- function(group, species) {
+  row <- empty_worms()[0]
+  row <- data.table::rbindlist(list(row, data.table::data.table(
+    Group = group, species_std = species,
+    WoRMS_check_result = NA_character_, WoRMS_AphiaID = NA_character_,
+    WoRMS_valid_AphiaID = NA_character_, WoRMS_scientificname = NA_character_,
+    WoRMS_valid_name = NA_character_, WoRMS_status = NA_character_,
+    WoRMS_rank = NA_character_, WoRMS_phylum = NA_character_,
+    WoRMS_class = NA_character_, WoRMS_isExtinct = NA_character_,
+    WoRMS_checked_utc = format(Sys.time(), tz = "UTC", usetz = TRUE),
+    WoRMS_error = NA_character_
+  )))
+  row
+}
+lookup_worms <- function(group, species) {
+  result_row <- new_worms_row(group, species)
+  last_error <- NA_character_
+  for (attempt in seq_len(MAX_WORMS_ATTEMPTS)) {
+    response <- tryCatch(
+      worrms::wm_records_name(name = species, fuzzy = FALSE,
+                             marine_only = FALSE),
+      error = function(e) e
+    )
+    if (inherits(response, "error")) {
+      last_error <- conditionMessage(response)
+      if (grepl("204.*No Content|No Content.*204", last_error,
+                ignore.case = TRUE)) {
+        result_row[, `:=`(WoRMS_check_result = "No_exact_match",
+                          WoRMS_error = last_error)]
+        return(result_row)
+      }
+    } else if (is.null(response)) {
+      result_row[, WoRMS_check_result := "No_exact_match"]
+      return(result_row)
+    } else if (!is.data.frame(response)) {
+      last_error <- "WoRMS returned an unexpected response type"
+    } else if (!nrow(response)) {
+      result_row[, WoRMS_check_result := "No_exact_match"]
+      return(result_row)
+    } else {
+      rec <- data.table::as.data.table(response)
+      if (!"scientificname" %in% names(rec)) {
+        last_error <- "WoRMS response lacks scientificname"
+      } else {
+        rec <- rec[name_key(scientificname) == name_key(species)]
+        if (!nrow(rec)) {
+          result_row[, WoRMS_check_result := "No_exact_match"]
+          return(result_row)
+        }
+        rank_col <- if (group == "Brachiopoda") "phylum" else "class"
+        if (!rank_col %in% names(rec)) {
+          result_row[, WoRMS_check_result := paste0("Missing_", rank_col)]
+          return(result_row)
+        }
+        rec <- rec[name_key(get(rank_col)) == name_key(group)]
+        if (!nrow(rec)) {
+          result_row[, WoRMS_check_result := paste0("Wrong_", rank_col)]
+          return(result_row)
+        }
+        if (nrow(rec) != 1L) {
+          result_row[, WoRMS_check_result := "Ambiguous_exact_match"]
+          return(result_row)
+        }
+        fields <- c("AphiaID", "valid_AphiaID", "scientificname",
+                    "valid_name", "status", "rank", "phylum", "class",
+                    "isExtinct")
+        for (field in fields) {
+          val <- if (field %in% names(rec)) clean_text(rec[[field]][1L]) else NA_character_
+          data.table::set(result_row, j = paste0("WoRMS_", field), value = val)
+        }
+        aid <- suppressWarnings(as.integer(result_row$WoRMS_AphiaID))
+        valid_aid <- suppressWarnings(as.integer(result_row$WoRMS_valid_AphiaID))
+        status <- name_key(result_row$WoRMS_status)
+        rank <- name_key(result_row$WoRMS_rank)
+        current <- name_key(result_row$WoRMS_scientificname)
+        valid <- name_key(result_row$WoRMS_valid_name)
+        decision <- if (is.na(aid) || is.na(valid_aid) ||
+                        is.na(status) || is.na(rank)) {
+          "Incomplete_API_response"
+        } else if (status != "accepted") {
+          "Not_accepted_or_synonym"
+        } else if (rank != "species") {
+          "Not_species_rank"
+        } else if (is.na(current) || is.na(valid) ||
+                   current != name_key(species) || current != valid ||
+                   aid != valid_aid) {
+          "Accepted_name_inconsistent"
+        } else {
+          "Accepted_exact"
+        }
+        result_row[, WoRMS_check_result := decision]
+        return(result_row)
+      }
+    }
+    if (attempt < MAX_WORMS_ATTEMPTS) Sys.sleep(attempt)
+  }
+  result_row[, `:=`(WoRMS_check_result = "API_error", WoRMS_error = last_error)]
+  result_row
+}
+
+dir.create(dirname(worms_cache_file), recursive = TRUE, showWarnings = FALSE)
+save_worms_cache <- function(value, path) {
+  temporary <- tempfile(pattern = ".worms_", tmpdir = dirname(path),
+                        fileext = ".rds")
+  on.exit(unlink(temporary), add = TRUE)
+  saveRDS(value, temporary)
+  if (!file.copy(temporary, path, overwrite = TRUE)) {
+    stop("Could not save WoRMS cache checkpoint: ", path)
+  }
+}
+cache <- if (file.exists(worms_cache_file)) readRDS(worms_cache_file) else {
+  list(schema_version = 1L, entries = empty_worms())
+}
+if (!is.list(cache) || !identical(cache$schema_version, 1L) ||
+    !data.table::is.data.table(cache$entries) ||
+    !identical(names(cache$entries), names(empty_worms())) ||
+    anyDuplicated(cache$entries, by = c("Group", "species_std")) ||
+    anyNA(cache$entries$WoRMS_check_result) ||
+    any(cache$entries$WoRMS_check_result %in%
+          c("API_error", "Incomplete_API_response"))) {
+  stop("Invalid WoRMS cache. Review it; no existing cache was overwritten.")
+}
+# Refresh cache entries from the former extinction filter.
+cache$entries <- cache$entries[WoRMS_check_result != "Extinct_taxon"]
+requests <- unique(selected[, .(Group, species_std)])
+pending <- requests[!cache$entries, on = .(Group, species_std)]
+if (nrow(pending) && (file.exists(species_file) || file.exists(analysis_file))) {
+  stop("WoRMS cache is incomplete for the existing 04 outputs (", nrow(pending),
+       " names). Restore the original cache or archive the old outputs before rebuilding.")
+}
+if (nrow(pending) && !ALLOW_WORMS_DOWNLOADS) {
+  stop("WoRMS downloads are disabled and ", nrow(pending), " names are not cached.")
+}
+message("04 | WoRMS names to check online: ", nrow(pending))
+new_results <- vector("list", nrow(pending))
+if (nrow(pending) && !requireNamespace("worrms", quietly = TRUE)) {
+  stop("Missing R package: worrms")
+}
+for (i in seq_len(nrow(pending))) {
+  new_results[[i]] <- lookup_worms(pending$Group[i], pending$species_std[i])
+  if (i %% 10L == 0L || i == nrow(pending)) {
+    recent <- data.table::rbindlist(new_results[seq_len(i)])
+    reusable <- recent[!WoRMS_check_result %in%
+                         c("API_error", "Incomplete_API_response")]
+    cache$entries <- unique(data.table::rbindlist(
+      list(cache$entries, reusable), use.names = TRUE
+    ), by = c("Group", "species_std"), fromLast = TRUE)
+    save_worms_cache(cache, worms_cache_file)
+    message("04 | WoRMS names checked: ", i, "/", nrow(pending))
+  }
+  Sys.sleep(WORMS_PAUSE_SEC)
+}
+all_new <- if (length(new_results)) {
+  data.table::rbindlist(new_results)
+} else empty_worms()
+checks <- unique(data.table::rbindlist(list(cache$entries, all_new)),
+                 by = c("Group", "species_std"), fromLast = TRUE)
+tax_audit <- merge(selected, checks, by = c("Group", "species_std"),
+                   all.x = TRUE, sort = FALSE)
+if (nrow(tax_audit) != nrow(selected) ||
+    anyDuplicated(tax_audit, by = c("Group", "species_std"))) {
+  stop("The WoRMS join violated one-row-per-species integrity.")
+}
+api_pending <- tax_audit[
+  is.na(WoRMS_check_result) |
+    WoRMS_check_result %in% c("API_error", "Incomplete_API_response"), .N
+]
+if (api_pending) {
+  print(tax_audit[is.na(WoRMS_check_result) |
+                    WoRMS_check_result %in% c("API_error", "Incomplete_API_response"),
+                  .(Group, species_std, WoRMS_error)])
+  stop("WoRMS validation is incomplete for ", api_pending,
+       " names. Retry 04; successful queries remain cached. Existing outputs are unchanged.")
+}
+accepted <- data.table::copy(tax_audit[WoRMS_check_result == "Accepted_exact"])
+if (!setequal(accepted$Group, groups)) {
+  stop("One or both groups are missing after WoRMS validation.")
+}
+accepted[, `:=`(
+  Accepted_name = WoRMS_valid_name,
+  AphiaID = suppressWarnings(as.integer(WoRMS_valid_AphiaID))
+)]
+accepted[, name_key := name_key(Accepted_name)]
+if (anyNA(accepted$AphiaID) || anyNA(accepted$name_key) ||
+    anyDuplicated(accepted$AphiaID) || anyDuplicated(accepted$name_key)) {
+  stop("Accepted WoRMS identities are missing or duplicated; inspect audit.")
+}
+# 4. Match the reviewed ecology and ornamentation table.
+master_paths <- file.path(c("inputs", "data", ".", "upload"), master_basename)
+master_found <- master_paths[file.exists(master_paths)]
+if (length(master_found) != 1L) {
+  stop("Expected exactly one reviewed ecology master in inputs/, data/, ",
+       "project root, or upload/: ", master_basename,
+       ". Found ", length(master_found), ".")
+}
+master_path <- master_found[[1L]]
+sheets <- readxl::excel_sheets(master_path)
+if (!all(c("Species_master", "TCI_review_80") %in% sheets)) {
+  stop("Reviewed Excel must contain Species_master and TCI_review_80.")
+}
+master <- data.table::as.data.table(readxl::read_excel(
+  master_path, sheet = "Species_master"
+))
+data.table::setnames(master, trimws(names(master)))
+master_required <- c(
+  "Accepted_name", "AphiaID", "Clade", "Family", "Genus",
+  "Life_habit_std", "Mobility_std", "Feeding_mode_std",
+  "Ecology_status", "TCI", "Ornamented", "TCI_morphotype",
+  "Source or Evidence", "OBIS_habitat_raw"
+)
+if (!all(master_required %in% names(master))) {
+  stop("Master missing columns: ",
+       paste(setdiff(master_required, names(master)), collapse = ", "))
+}
+master[, name_key := name_key(Accepted_name)]
+if (!nrow(master) || anyNA(master$name_key) ||
+    anyDuplicated(master$name_key)) {
+  stop("Species_master has missing or duplicated accepted names.")
+}
+master[, TCI := tolower(clean_text(TCI))]
+if (any(!is.na(master$TCI) & !master$TCI %in% names(tci_mapping))) {
+  stop("Species_master has an unrecognized TCI category.")
+}
+
+tci <- data.table::as.data.table(readxl::read_excel(
+  master_path, sheet = "TCI_review_80"
+))
+tci_required <- c("Accepted_name", "Revised_TCI", "Revised_TCI_score",
+                  "Ornamented", "Morphology_review_status")
+if (!all(tci_required %in% names(tci))) {
+  stop("TCI_review_80 lacks revised TCI codes or numeric scores.")
+}
+tci[, `:=`(name_key = name_key(Accepted_name),
+           TCI_review_code = tolower(clean_text(Revised_TCI)),
+           TCI_score = suppressWarnings(as.numeric(Revised_TCI_score)))]
+if (anyNA(tci$name_key) || anyDuplicated(tci$name_key) ||
+    anyNA(tci$TCI_review_code) || anyNA(tci$TCI_score) ||
+    any(!tci$TCI_review_code %in% names(tci_mapping)) ||
+    any(tci$TCI_score != unname(tci_mapping[tci$TCI_review_code]))) {
+  stop("TCI_review_80 has duplicate names or invalid manuscript TCI scores.")
+}
+tci_columns <- c("name_key", "TCI_review_code", "TCI_score",
+                 "Morphology_review_status")
+tci_columns <- intersect(tci_columns, names(tci))
+master <- merge(master, tci[, ..tci_columns], by = "name_key",
+                all.x = TRUE, sort = FALSE)
+tci_disagreement <- !is.na(master$TCI_review_code) &
+  (is.na(master$TCI) | master$TCI != master$TCI_review_code)
+if (any(tci_disagreement, na.rm = TRUE)) {
+  stop("TCI letters disagree between Species_master and TCI_review_80.")
+}
+data.table::setnames(master, c("Accepted_name", "AphiaID"),
+                     c("Master_Accepted_name", "Master_AphiaID"))
+joined <- merge(accepted, master, by = "name_key", all.x = TRUE,
+                sort = FALSE)
+if (nrow(joined) != nrow(accepted) ||
+    anyDuplicated(joined, by = c("Group", "species_std"))) {
+  stop("Ecology join violated one-row-per-species integrity.")
+}
+joined[, `:=`(
+  Clade = clean_text(Clade),
+  Life_habit_std = clean_text(Life_habit_std),
+  Mobility_std = clean_text(Mobility_std),
+  Feeding_mode_std = clean_text(Feeding_mode_std),
+  Ecology_status = clean_text(Ecology_status)
+)]
+master_id <- suppressWarnings(as.numeric(joined$Master_AphiaID))
+joined[, `:=`(
+  Master_AphiaID_conflict = !is.na(clean_text(Master_AphiaID)) &
+    (!is.finite(master_id) | master_id != AphiaID),
+  Master_Clade_conflict = !is.na(Clade) & Clade != Group,
+  Ecology_three_traits_match =
+    !is.na(Life_habit_std) & !is.na(Mobility_std) &
+    !is.na(Feeding_mode_std) &
+    trait_key(Life_habit_std) == "epifaunal" &
+    trait_key(Mobility_std) == "nonmobile" &
+    trait_key(Feeding_mode_std) %in% c("suspension", "suspensionfeeding")
+)]
+joined[, Ecology_known_conflict :=
+         (!is.na(Life_habit_std) & trait_key(Life_habit_std) != "epifaunal") |
+         (!is.na(Mobility_std) & trait_key(Mobility_std) != "nonmobile") |
+         (!is.na(Feeding_mode_std) &
+            !trait_key(Feeding_mode_std) %in% c("suspension", "suspensionfeeding"))]
+joined[, Exclusion_reason := data.table::fcase(
+  is.na(Master_Accepted_name), "Missing_from_reviewed_master",
+  Master_Clade_conflict | is.na(Clade), "Clade_mismatch_or_missing",
+  Master_AphiaID_conflict, "AphiaID_mismatch",
+  Ecology_known_conflict, "Ecology_trait_conflict",
+  !Ecology_three_traits_match, "Ecology_traits_incomplete",
+  default = NA_character_
+)]
+joined[, Ecology_join_result := data.table::fifelse(
+  is.na(Exclusion_reason), "Eligible_for_05", "Excluded_from_05"
+)]
+matched <- data.table::copy(joined[Ecology_join_result == "Eligible_for_05"])
+if (!nrow(matched) || !all(groups %in% matched$Group)) {
+  stop("No matched species, or one clade is absent after ecology screening.")
+}
+if (anyNA(matched$TCI) || anyNA(matched$TCI_score) ||
+    any(matched$TCI_score != unname(tci_mapping[matched$TCI]))) {
+  stop("Ecologically eligible species lack validated TCI/TCI_score. ",
+       "Review the Excel master before producing the script 05 input.")
+}
+
+# Check the binary trait and evidence labels before joining occurrences.
+parse_binary <- function(x) {
+  x <- tolower(clean_text(x))
+  fifelse(x %in% c("1", "true"), 1L,
+          fifelse(x %in% c("0", "false"), 0L, NA_integer_))
+}
+review_rows <- match(matched$name_key, tci$name_key)
+expected_binary <- as.integer(matched$TCI_score > 0)
+if (anyNA(review_rows) ||
+    !identical(parse_binary(matched$Ornamented), expected_binary) ||
+    !identical(parse_binary(tci$Ornamented[review_rows]), expected_binary)) {
+  stop("Binary ornamentation disagrees with TCI. Review both Excel sheets.")
+}
+if (any(!matched$Ecology_status %in% c("Species_verified", "Higher_taxon_inferred"))) {
+  stop("A matched species lacks a resolved ecology evidence category.")
+}
+if (anyNA(clean_text(matched$Family)) || anyNA(clean_text(matched$Genus))) {
+  stop("Missing family or genus in matched species.")
+}
+if (anyNA(clean_text(matched$`Source or Evidence`)) ||
+    anyNA(clean_text(tci$Morphology_review_status[review_rows]))) {
+  stop("Missing ecology source or morphology review status in matched species.")
+}
+# Extinction flags are reported, not used as a species filter.
+# 5. Keep occurrences of the matched species.
+keep_occ <- intersect(c(
+  "Group", "Region", "species_std", "scientificName",
+  "decimalLongitude", "decimalLatitude", "lon_cell", "lat_cell",
+  "minimumDepthInMeters",
+  "maximumDepthInMeters", "depth_qc_status", "habitat",
+  "id", "datasetID", "Raw_row_index", "Query_region"
+), names(occ))
+analysis_names <- c(
+  "Group", "species_std", "Accepted_name", "AphiaID", "Family", "Genus",
+  "TCI", "TCI_score", "Ornamented", "TCI_morphotype",
+  "Life_habit_std", "Mobility_std", "Feeding_mode_std", "Ecology_status",
+  "selection_rule", "Morphology_review_status"
+)
+analysis_names <- intersect(analysis_names, names(matched))
+analysis_map <- matched[, ..analysis_names]
+analysis <- merge(occ[, ..keep_occ], analysis_map,
+                  by = c("Group", "species_std"), sort = FALSE)
+if (!nrow(analysis) || anyNA(analysis$Accepted_name) ||
+    anyNA(analysis$TCI_score) ||
+    anyDuplicated(analysis$Raw_row_index) ||
+    nrow(analysis) != sum(matched$n_occurrences) ||
+    data.table::uniqueN(analysis[, .(Group, species_std)]) != nrow(matched)) {
+  stop("The occurrence-level analysis dataset failed the species join QC.")
+}
+
+# 6. Summarise coverage and exclusions for the supplementary tables.
+# Count name disagreements and explicit fossil records without changing the cohort.
+record_qc <- occ[, .(Group, species_std)]
+record_qc[, name_disagreement := if ("OBIS_species_binomial" %in% names(occ)) {
+  ifelse(is.na(occ$OBIS_species_binomial), NA,
+         occ$OBIS_species_binomial != occ$species_std)
+} else NA]
+record_qc[, fossil_record := if ("basisOfRecord" %in% names(occ)) {
+  basis <- tolower(gsub("[^[:alnum:]]", "", clean_text(occ$basisOfRecord)))
+  basis[basis %in% c("", "na", "null", "unknown", "notprovided", "unspecified")] <- NA_character_
+  basis == "fossilspecimen"
+} else NA]
+count_known <- function(x) if (all(is.na(x))) NA_integer_ else sum(x, na.rm = TRUE)
+record_qc <- record_qc[, .(
+  n_OBIS_names_compared = sum(!is.na(name_disagreement)),
+  n_OBIS_name_disagreements = count_known(name_disagreement),
+  n_basis_of_record_known = sum(!is.na(fossil_record)),
+  n_explicit_fossil_records = count_known(fossil_record)
+), by = .(Group, species_std)]
+
+stage_keys <- list(
+  Cleaned_all = unique(full_species[, .(Group, species_std)]),
+  Regional_K90 = unique(selected[, .(Group, species_std)]),
+  WoRMS_accepted = unique(accepted[, .(Group, species_std)]),
+  Ecology_matched = unique(matched[, .(Group, species_std)])
+)
+# Pooled species counts are deduplicated; cells keep their regional keys.
+coverage_counts <- function(d) {
+  rbindlist(list(
+    d[, .(n_species = .N, n_cells = sum(n_cells),
+          n_occurrences = sum(n_occurrences)), by = .(Group, Region)],
+    d[, .(Region = "All", n_species = uniqueN(species_std),
+          n_cells = sum(n_cells), n_occurrences = sum(n_occurrences)), by = Group]
+  ), use.names = TRUE)
+}
+base <- coverage_counts(region_metrics)
+setnames(base, c("n_species", "n_cells", "n_occurrences"),
+         c("n_species_total", "n_cells_total", "n_occurrences_total"))
+coverage_parts <- lapply(names(stage_keys), function(stage) {
+  kept <- merge(region_metrics, stage_keys[[stage]],
+                by = c("Group", "species_std"), sort = FALSE)
+  retained <- coverage_counts(kept)
+  setnames(retained, c("n_species", "n_cells", "n_occurrences"),
+           c("n_species_retained", "n_cells_retained", "n_occurrences_retained"))
+  qc <- merge(base, retained, by = c("Group", "Region"),
+              all.x = TRUE, sort = FALSE)
+  for (field in c("n_species_retained", "n_cells_retained",
+                  "n_occurrences_retained")) {
+    data.table::set(qc, i = which(is.na(qc[[field]])), j = field, value = 0L)
+  }
+  qc[, `:=`(
+    Stage = stage,
+    cell_coverage = n_cells_retained / n_cells_total,
+    occurrence_coverage = n_occurrences_retained / n_occurrences_total
+  )]
+  qc
+})
+coverage <- data.table::rbindlist(coverage_parts)
+coverage[, local_K90_cell_coverage := NA_real_]
+coverage[Stage == "Regional_K90" & Group == "Bivalvia" & Region != "All",
+         local_K90_cell_coverage := local_k90$local_K90_cell_coverage[
+           match(Region, local_k90$Region)]]
+data.table::setcolorder(coverage, c(
+  "Stage", "Group", "Region", "n_species_total", "n_species_retained",
+  "n_cells_total", "n_cells_retained", "cell_coverage",
+  "n_occurrences_total", "n_occurrences_retained", "occurrence_coverage"
+))
+if (coverage[Stage == "Regional_K90" & Group == "Bivalvia",
+             any(cell_coverage < K_THRESHOLD - 1e-12)] ||
+    coverage[Stage == "Regional_K90" & Group == "Brachiopoda",
+             any(cell_coverage < 1 - 1e-12)]) {
+  stop("K90 coverage QC failed; check the regional occupancy calculation.")
+}
+
+# Record the reason each name was excluded.
+status_cols <- c("Group", "species_std", "Ecology_join_result",
+                 "Exclusion_reason", "Master_Accepted_name",
+                 "Master_AphiaID", "Master_AphiaID_conflict",
+                 "Master_Clade_conflict", "Life_habit_std", "Mobility_std",
+                 "Feeding_mode_std", "Ecology_status", "TCI", "TCI_score",
+                 "Family", "Genus", "Morphology_review_status", "Ornamented",
+                 "TCI_morphotype", "Source or Evidence")
+status_cols <- intersect(status_cols, names(joined))
+screening_audit <- merge(tax_audit, joined[, ..status_cols],
+                         by = c("Group", "species_std"),
+                         all.x = TRUE, sort = FALSE)
+screening_audit[is.na(Ecology_join_result), `:=`(
+  Ecology_join_result = "Excluded_from_05",
+  Exclusion_reason = paste0("WoRMS_", WoRMS_check_result)
+)]
+if (nrow(screening_audit) != nrow(selected) ||
+    anyDuplicated(screening_audit, by = c("Group", "species_std")) ||
+    anyNA(screening_audit$Ecology_join_result)) {
+  stop("Final screening audit failed one-row-per-species QC.")
+}
+# Add names outside K90, without implying that WoRMS was queried for them.
+not_selected <- full_species[!selected, on = .(Group, species_std)]
+not_selected[, `:=`(selection_rule = "Outside_regional_K90",
+                    Ecology_join_result = "Excluded_from_05",
+                    Exclusion_reason = "Outside_regional_K90")]
+screening_audit <- rbindlist(list(screening_audit, not_selected),
+                             use.names = TRUE, fill = TRUE)
+screening_audit[, Selected_for_WoRMS := Exclusion_reason != "Outside_regional_K90" |
+                                        is.na(Exclusion_reason)]
+# Keep the morphology notes and references in the audit, not the occurrence table.
+review_fields <- intersect(c("name_key", "Morphology_review_note", "Supporting_sources"),
+                           names(tci))
+screening_audit[, name_key := name_key(Master_Accepted_name)]
+screening_audit <- merge(screening_audit, tci[, ..review_fields],
+                         by = "name_key", all.x = TRUE, sort = FALSE)
+screening_audit[, name_key := NULL]
+screening_audit <- merge(screening_audit, record_qc,
+                         by = c("Group", "species_std"), all.x = TRUE, sort = FALSE)
+if (nrow(screening_audit) != nrow(full_species) ||
+    anyDuplicated(screening_audit, by = c("Group", "species_std")) ||
+    sum(screening_audit$Selected_for_WoRMS) != nrow(selected) ||
+    sum(screening_audit$Ecology_join_result == "Eligible_for_05") != nrow(matched)) {
+  stop("The full screening audit does not match the species inventory.")
+}
+if (sum(coverage[Stage == "Ecology_matched" & Region == "All", n_occurrences_retained]) != nrow(analysis) ||
+    sum(coverage[Stage == "Ecology_matched" & Region == "All", n_species_retained]) != nrow(matched)) {
+  stop("Coverage totals do not match the final analysis dataset.")
+}
+data.table::setorder(screening_audit, Group, species_std)
+data.table::setorder(joined, Group, Accepted_name)
+
+# Check record provenance before accepting the living-species cohort.
+fossil_qc <- screening_audit[Ecology_join_result == "Eligible_for_05", .(
+  n_occurrences = sum(n_occurrences),
+  n_basis_known = sum(n_basis_of_record_known),
+  n_explicit_fossil_records = count_known(n_explicit_fossil_records)
+), by = Group]
+fossil_qc[, n_basis_missing := n_occurrences - n_basis_known]
+message("04 | Basis-of-record QC for matched species:")
+print(fossil_qc)
+message("04 | WoRMS extinction flags for matched species (audit only):")
+print(matched[, .N, by = .(Group, WoRMS_isExtinct)])
+
+fossil_hits <- screening_audit[Ecology_join_result == "Eligible_for_05" &
+                                 n_explicit_fossil_records > 0,
+                               .(Group, species_std, n_explicit_fossil_records)]
+if (nrow(fossil_hits)) {
+  print(fossil_hits)
+  stop("Matched species include records marked FossilSpecimen. Review them before continuing. Existing RDS files were not changed.")
+}
+if (any(fossil_qc$n_basis_missing > 0L)) {
+  warning("Some matched records have no basis-of-record information; fossil status is not verified for those records.")
+}
+
+screening_metadata <- list(
+  workflow = "K90_WoRMS_ecology_v1",
+  grid_resolution_degrees = GRID_RES_DEG,
+  k90_threshold = K_THRESHOLD,
+  reviewed_master_md5 = unname(tools::md5sum(master_path)),
+  ecology_filter = c("Epifaunal", "Non-mobile", "Suspension")
+)
+attr(joined, "screening_metadata") <- screening_metadata
+attr(analysis, "screening_metadata") <- screening_metadata
+
+dir.create(dirname(species_file), recursive = TRUE, showWarnings = FALSE)
+dir.create(dirname(audit_file), recursive = TRUE, showWarnings = FALSE)
+# Compare both existing RDS files before writing anything.
+# A deliberate change to the data or codes requires a new analysis run.
+check_snapshot <- function(x, path) {
+  if (!file.exists(path)) return(invisible(NULL))
+  old <- readRDS(path)
+  same <- is.data.frame(old) && nrow(old) == nrow(x) &&
+    identical(names(old), names(x)) &&
+    all(vapply(names(x), function(field) identical(old[[field]], x[[field]]),
+               logical(1))) &&
+    identical(attr(old, "screening_metadata"), attr(x, "screening_metadata"))
+  if (!same) {
+    stop("Existing output differs: ", path,
+         ". Archive the old outputs and review the changes before rebuilding 04 onward.")
+  }
+  message("04 | Existing output retained: ", path)
+}
+check_snapshot(joined, species_file)
+check_snapshot(analysis, analysis_file)
+for (path in c(species_file, analysis_file)) {
+  if (!file.exists(path)) {
+    value <- if (path == species_file) joined else analysis
+    temporary <- tempfile(pattern = ".screening_", tmpdir = dirname(path),
+                               fileext = ".rds")
+    saveRDS(value, temporary)
+    if (file.exists(path) || !file.rename(temporary, path)) {
+      unlink(temporary)
+      stop("Could not save ", path, " without replacing an existing file.")
+    }
+  }
+}
+data.table::fwrite(screening_audit, audit_file, na = "")
+data.table::fwrite(coverage, coverage_file, na = "")
+
+message("04 | Complete inventory: Bivalvia = ",
+        full_species[Group == "Bivalvia", .N], "; Brachiopoda = ",
+        full_species[Group == "Brachiopoda", .N])
+message("04 | After K90: Bivalvia = ",
+        selected[Group == "Bivalvia", .N], "; Brachiopoda = ",
+        selected[Group == "Brachiopoda", .N])
+message("04 | WoRMS accepted: Bivalvia = ",
+        accepted[Group == "Bivalvia", .N], "; Brachiopoda = ",
+        accepted[Group == "Brachiopoda", .N])
+message("04 | Ecology matched: Bivalvia = ",
+        matched[Group == "Bivalvia", .N], "; Brachiopoda = ",
+        matched[Group == "Brachiopoda", .N])
+message("04 | Matched occurrence records: ",
+        format(nrow(analysis), big.mark = ","))
+message("04 | Eligible ecology evidence categories:")
+print(matched[, .N, by = .(Group, Ecology_status)][order(Group, Ecology_status)])
+message("04 | Ornamentation and ecology evidence:")
+print(matched[, .(n_species = .N, n_ornamented = sum(TCI_score > 0)), by = Group])
+message("04 | Morphology review status:")
+print(matched[, .N, by = .(Group, Morphology_review_status)])
+message("04 | Pooled coverage (regional species counts are not additive):")
+print(coverage[Region == "All", .(Stage, Group, n_species_retained, cell_coverage)])
+message("04 | Validated species master: ", species_file)
+message("04 | Occurrences for 05: ", analysis_file)
+message("04 | Screening audit: ", audit_file)
+message("04 | Coverage QC: ", coverage_file)
