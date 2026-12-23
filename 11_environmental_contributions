@@ -1,0 +1,416 @@
+# 11 | Environmental contributions at species and assemblage scales
+# Run after 08, 09 and 10. Assemblage models describe conditional patterns.
+
+main <- function() {
+  file08 <- "outputs/08_species_environment_models.rds"
+  file09 <- "outputs/09_descriptive_ornamentation.rds"
+  file10 <- "outputs/10_spatial_residual_diagnostics.rds"
+  paths <- c(bundle = "outputs/11_environmental_contributions.rds",
+    models = "outputs/tables/11_model_comparisons.csv",
+    effects = "outputs/tables/11_environmental_contributions.csv",
+    cv = "outputs/tables/11_predictive_validation.csv",
+    figure = "outputs/figures/11_environmental_contributions.png")
+  GROUPS <- c("Bivalvia", "Brachiopoda")
+  REGIONS <- c("Mediterranean", "Atl-North", "Atl-South")
+  ENV <- c("SFT", "SST", "Depth", "Salinity", "Chlorophyll", "Distance_to_coast_km", "Latitude")
+  Z <- c("SFT_z", "SST_z", "logDepth_z", "Salinity_z", "logChlorophyll_z", "logCoast_z", "Latitude_z")
+  names(Z) <- ENV
+  BLOCK_KM <- 500
+  BUFFER_KM <- 100
+  PALETTE <- c(Bivalvia = "#237A4B", Brachiopoda = "#8753A1")
+  packages <- c("data.table", "ggplot2", "sf", "h3jsr", "brglm2", "detectseparation")
+  missing <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
+  if (length(missing)) stop("Missing R packages: ", paste(missing, collapse = ", "))
+  suppressPackageStartupMessages(library(data.table))
+  if (!all(file.exists(c(file08, file09, file10)))) stop("Run 08–10 first.")
+  direct <- c(file08, file09, file10)
+  direct_hash <- tools::md5sum(direct)
+  d08 <- readRDS(file08); d09 <- readRDS(file09); d10 <- readRDS(file10)
+  inputs <- unique(c(file08, file09, file10, names(d10$input_md5), names(d09$input_md5), names(d08$input_md5)))
+  if (!all(file.exists(inputs))) stop("Missing upstream files.")
+  hashes <- tools::md5sum(inputs)
+  if (!identical(hashes[direct], direct_hash)) stop("An input changed while reading.")
+  for (b in list(d08, d09, d10)) {
+    if (!length(b$input_md5) || !identical(hashes[names(b$input_md5)], b$input_md5)) stop("Stale upstream bundle. Rerun the affected scripts.")
+  }
+  if (!identical(d09$schema_version, "09.1") || !identical(d10$schema_version, "10.1") ||
+      !identical(d08$source_md5, d09$source_md5) || !identical(d09$source_md5, d10$source_md5) ||
+      !isTRUE(d09$primary_resolution == 4L) || !isTRUE(d09$primary_depth_limit_m == 1000) ||
+      !identical(d09$environmental_filter$require_SST, FALSE)) stop("Incompatible upstream settings.")
+  if (!all(c("occupancy_shift", "tci_0_1_summary") %in% names(d09)) ||
+      !"n_family_draws" %in% names(d10$tests)) stop("Run the final versions of 09 and 10.")
+  if (!identical(as.character(packageVersion("h3jsr")), unname(d09$package_versions["h3jsr"])))
+    stop("Use the same h3jsr version as 09.")
+  require_cols <- function(d, cols) {
+    if (!nrow(d) || !all(cols %in% names(d))) stop("Missing fields: ", paste(setdiff(cols, names(d)), collapse = ", "))
+  }
+  sp <- copy(as.data.table(d08$species_environment))
+  tr <- copy(as.data.table(d09$species_traits))
+  sp[, Group := as.character(Group)]; tr[, Group := as.character(Group)]
+  tk <- c("Group", "Accepted_name", "Binary_Trait", "Family", "TCI_score")
+  require_cols(sp, c(tk, ENV, "n_cells", paste0("fraction_cells_", REGIONS)))
+  if (anyDuplicated(sp, by = tk[1:2]) || anyDuplicated(tr, by = tk[1:2]) ||
+      !fsetequal(sp[, ..tk], tr[, ..tk]) || anyNA(sp$Binary_Trait) ||
+      any(!sp$Binary_Trait %in% 0:1)) stop("Species cohort mismatch.")
+  if (!identical(as.integer(table(factor(sp$Group, levels=GROUPS))), c(33L,31L)))
+    stop("Unexpected primary species counts.")
+  model08 <- d08$models$Primary
+  train08 <- model.frame(model08)
+  if (nrow(train08)!=nrow(sp) || !identical(as.character(train08$Group), sp$Group) ||
+      !isTRUE(all.equal(as.numeric(train08$Binary_Trait), as.numeric(sp$Binary_Trait))) ||
+      !isTRUE(all.equal(as.numeric(train08$SFT_z), sp$SFT_z)) ||
+      !isTRUE(all.equal(as.numeric(train08$logDepth_z), sp$logDepth_z))) stop("08 model rows differ from species.")
+  sp[, `:=`(y = Binary_Trait, richness = 1, id = paste(Group, Accepted_name, sep = ":"),
+    region_north = get("fraction_cells_Atl-North"), region_south = get("fraction_cells_Atl-South"))]
+  fractions <- as.matrix(sp[, paste0("fraction_cells_", REGIONS), with=FALSE])
+  if (any(!is.finite(fractions)) || any(fractions<0 | fractions>1) ||
+      any(abs(rowSums(fractions)-1)>1e-8)) stop("Invalid species region fractions.")
+  # Region fractions use occupied geographic cells, not record counts.
+  make_hex <- function(res) {
+    h <- d09$results[[as.character(res)]]
+    x <- copy(as.data.table(h$assemblages)); x[, Group := as.character(Group)]
+    require_cols(x, c("h3", "Group", ENV, "n_species", "n_ornamented", "proportion_ornamented"))
+    geo <- unique(as.data.table(h$regional_geographic_cells)[, .(h3, Group, Region, geo_id)])
+    if (!all(geo$Region %in% REGIONS)) stop("Unknown region.")
+    # Split the weight of a boundary cell across its recorded region labels.
+    geo[, region_weight := 1/.N, by = .(h3, Group, geo_id)]
+    frac <- geo[, .(region_north = sum(region_weight[Region == "Atl-North"])/sum(region_weight),
+                   region_south = sum(region_weight[Region == "Atl-South"])/sum(region_weight)), by = .(h3, Group)]
+    x <- merge(x, frac, by = c("h3", "Group"), all.x = TRUE, sort = FALSE)
+    x[, `:=`(y = proportion_ornamented, richness = n_species, id = paste(Group, h3, sep = ":"))]
+    if (anyDuplicated(x, by = "id") || any(!is.finite(x$richness) | x$richness < 1) ||
+        any(!is.finite(x$y) | x$y<0 | x$y>1) || any(abs(x$y - x$n_ornamented/x$richness) > 1e-10) ||
+        any(!is.finite(x$region_north) | !is.finite(x$region_south) | x$region_north<0 |
+          x$region_south<0 | x$region_north+x$region_south>1+1e-10)) stop("Invalid assemblage response or region fractions.")
+    for (g in GROUPS) {
+      m <- h$incidence_matrices[[g]]; a <- x[Group == g][match(rownames(m), h3)]
+      t <- tr[Group == g][match(colnames(m), Accepted_name), Binary_Trait]
+      if (nrow(a) != sum(x$Group == g) || anyNA(a$h3) || anyNA(t) || !all(rowSums(m) == a$richness) || !all(drop(m %*% t) == a$n_ornamented)) stop("Incidence mismatch.")
+    }
+    x
+  }
+  hex <- setNames(lapply(c(3L,4L,5L), make_hex), c("3","4","5"))
+  for (r in names(hex)) {
+    a <- hex[[r]][, .(n_H3=.N, n_incidences=sum(richness)), by=Group]
+    b <- as.data.table(d09$coverage)[Resolution==as.integer(r) & Min_species==1L]
+    j <- merge(a,b,by="Group")
+    if (nrow(j)!=2L || any(j$n_H3!=j$n_H3_meeting_threshold) ||
+        any(j$n_incidences!=j$n_species_H3_incidences)) stop("H3 coverage differs from 09.")
+  }
+  # All candidate models within a scenario use the same complete cases.
+  prepare <- function(d) {
+    d <- copy(d)
+    d[, Group := factor(Group, levels = GROUPS)]
+    if (any(d$Depth < 0 | d$Chlorophyll < 0 | d$Distance_to_coast_km < 0, na.rm = TRUE)) stop("Negative environmental values.")
+    d[, `:=`(logDepth = log1p(Depth), logChlorophyll = log1p(Chlorophyll), logCoast = log1p(Distance_to_coast_km))]
+    raw <- sub("_z$", "", unname(Z))
+    for (j in seq_along(raw)) d[, (unname(Z[j])) := get(raw[j])]
+    keep <- Reduce(`&`, lapply(d[, c(unname(Z), "region_north", "region_south", "y", "richness"), with = FALSE], is.finite))
+    d <- d[which(keep)]
+    setorder(d, Group, id)
+    d
+  }
+  # Scale on training data only; fixed formulas do not use outcome-based selection.
+  standardize <- function(train, test = train) {
+    train <- copy(train); test <- copy(test)
+    for (v in unname(Z)) {
+      mu <- mean(train[[v]]); s <- sd(train[[v]])
+      if (!is.finite(s) || s == 0) s <- 1
+      train[, (v) := (get(v)-mu)/s]; test[, (v) := (get(v)-mu)/s]
+    }
+    list(train = train, test = test)
+  }
+  formulas <- list(Null = y ~ 1, Group = y ~ Group,
+    Core_additive = y ~ Group + SFT_z + logDepth_z,
+    Core = y ~ Group * (SFT_z + logDepth_z),
+    SST_depth = y ~ Group * (SST_z + logDepth_z),
+    SFT_coast = y ~ Group * (SFT_z + logCoast_z),
+    Latitude_depth = y ~ Group * (Latitude_z + logDepth_z),
+    Region = y ~ Group * (region_north + region_south))
+  for (v in ENV) formulas[[paste0("Uni_", v)]] <- as.formula(paste("y ~ Group *", Z[[v]]))
+  for (v in c("Salinity", "Chlorophyll", "Distance_to_coast_km", "Latitude", "SST"))
+    formulas[[paste0("Core_plus_", v)]] <- as.formula(paste("y ~ Group * (SFT_z + logDepth_z) +", Z[[v]]))
+  formulas$Core_plus_Region <- y ~ Group * (SFT_z + logDepth_z) + region_north + region_south
+  # Keep model formulas independent of the working environment.
+  formulas <- lapply(formulas, function(f) {environment(f) <- baseenv(); f})
+  # SST and latitude alternatives are not independent contributions to the thermal gradient.
+  contrasts <- rbindlist(list(
+    data.table(Comparison = "Group_baseline", Variable = "Group", Full = "Group", Reduced = "Null"),
+    data.table(Comparison = "Core_total", Variable = "SFT + Depth", Full = "Core", Reduced = "Group"),
+    data.table(Comparison = "Core_interactions", Variable = "Group x core", Full = "Core", Reduced = "Core_additive"),
+    data.table(Comparison = "Marginal", Variable = c(ENV,"Region"), Full = c(paste0("Uni_", ENV), "Region"), Reduced = "Group"),
+    data.table(Comparison = "Core_unique", Variable = c("SFT","Depth"), Full = "Core", Reduced = c("Uni_Depth","Uni_SFT")),
+    data.table(Comparison = "Core_adjusted", Variable = c("Salinity","Chlorophyll","Distance_to_coast_km","Latitude","SST","Region"),
+      Full = paste0("Core_plus_", c("Salinity","Chlorophyll","Distance_to_coast_km","Latitude","SST","Region")), Reduced = "Core"),
+    data.table(Comparison = "Thermal_alternative", Variable = c("SST vs SFT","Latitude vs SFT","Coast vs Depth"),
+      Full = c("SST_depth","Latitude_depth","SFT_coast"), Reduced = "Core")))
+  # Use fractional logistic fits for cell means; no independent-cell likelihood tests.
+  fit_one <- function(d, f, scale, estimator, weights) {
+    if (nrow(d) < 8L || any(table(d$Group) < 4L) || length(unique(d$y)) < 2L) return(list(fit=NULL,status="Insufficient_training_data"))
+    if (scale == "Species" && any(d[, .(states=uniqueN(y)), by=Group]$states < 2L)) return(list(fit=NULL,status="Missing_clade_trait_state"))
+    cc <- if ("Group" %in% all.vars(f)) list(Group=contr.treatment(GROUPS)) else NULL
+    mm <- tryCatch(model.matrix(f, d, contrasts.arg=cc), error=function(e) NULL)
+    if (is.null(mm) || qr(mm)$rank < ncol(mm)) return(list(fit=NULL,status="Rank_deficient"))
+    warnings <- character()
+    out <- tryCatch(withCallingHandlers({
+      if (scale == "Species" && estimator == "ML") {
+        sep <- glm(f, data=d, family=binomial(), method=detectseparation::detect_separation, contrasts=cc, na.action=na.fail)
+        if (length(coef(sep)) != ncol(mm) || anyNA(coef(sep))) stop("Incomplete separation diagnostic.")
+        if (any(is.infinite(coef(sep))) || isTRUE(sep$outcome)) return(list(fit=NULL,status="Separation"))
+      }
+      if (scale == "Species" && estimator == "Bias_reduced") {
+        glm(f, data=d, family=binomial(), method=brglm2::brglmFit, contrasts=cc, na.action=na.fail,
+            control=brglm2::brglmControl(type="AS_mean",maxit=200))
+      } else {
+        # Weights are 1 for cell means, or recorded richness for incidence weighting.
+        d <- copy(d); d[, fit_weight := as.numeric(weights)]
+        glm(f, data=d, family=if(scale=="Species") binomial() else quasibinomial(), weights=fit_weight, contrasts=cc, na.action=na.fail, control=glm.control(maxit=100))
+      }
+    }, warning=function(w) {warnings <<- c(warnings,conditionMessage(w)); invokeRestart("muffleWarning")}), error=function(e) e)
+    if (inherits(out,"error")) return(list(fit=NULL,status=paste("Error",conditionMessage(out),sep=": ")))
+    if (is.list(out) && !inherits(out,"glm")) return(out)
+    if (!isTRUE(out$converged) || any(!is.finite(coef(out))) || (estimator=="ML" && any(abs(coef(out))>30)) ||
+        (scale != "Species" && any(abs(coef(out))>30))) return(list(fit=NULL,status="Unstable_fit"))
+    list(fit=out,status="Fitted",warnings=unique(warnings))
+  }
+  clip <- function(p) pmin(pmax(p,1e-8),1-1e-8)
+  loss <- function(y,p) {p <- clip(p); -(y*log(p)+(1-y)*log1p(-p))}
+  dev <- function(y,p) {
+    sat <- numeric(length(y)); a <- y>0; b <- y<1
+    sat[a] <- -y[a]*log(y[a]); sat[b] <- sat[b]-(1-y[b])*log1p(-y[b])
+    2*(loss(y,p)-sat)
+  }
+  weighted <- function(x,w) sum(x*w)/sum(w)
+  subsets <- function(d) c(list(Pooled=seq_len(nrow(d))),setNames(lapply(GROUPS,function(g)which(d$Group==g)),GROUPS))
+  # CV uses family holdouts for species and buffered geographic blocks for H3.
+  make_folds <- function(d, scale) {
+    if (scale == "Species") {
+      f <- ifelse(is.na(d$Family)|!nzchar(d$Family),paste0("Unknown_",d$id),paste(d$Group,d$Family,sep=":"))
+      return(list(block=f, distances=NULL))
+    }
+    ids <- sort(unique(d$h3))
+    xy <- sf::st_coordinates(h3jsr::cell_to_point(ids,simple=TRUE))[,1:2,drop=FALSE]
+    p <- sf::st_as_sf(data.frame(lon=xy[,1],lat=xy[,2]),coords=c("lon","lat"),crs=4326)
+    eq <- sf::st_coordinates(sf::st_transform(p,6933))
+    blocks <- paste(floor(eq[,1]/(BLOCK_KM*1000)),floor(eq[,2]/(BLOCK_KM*1000)),sep=":")
+    lon <- xy[,1]*pi/180; lat <- xy[,2]*pi/180
+    xyz <- cbind(cos(lat)*cos(lon),cos(lat)*sin(lon),sin(lat))
+    a <- tcrossprod(xyz); a[a>1] <- 1; a[a< -1] <- -1
+    dm <- 6371.0088*acos(a); diag(dm) <- 0
+    j <- match(d$h3,ids)
+    list(block=blocks[j],distances=dm[j,j,drop=FALSE])
+  }
+  overlap <- function(d, it, iv, h) {
+    if (is.null(h)) return(setNames(rep(NA_real_,length(GROUPS)),GROUPS))
+    vals <- vapply(GROUPS,function(g) {
+      m <- h$incidence_matrices[[g]]
+      a <- intersect(rownames(m),d$h3[it][d$Group[it]==g]); b <- intersect(rownames(m),d$h3[iv][d$Group[iv]==g])
+      if (!length(b)) return(NA_real_)
+      seen <- colSums(m[a,,drop=FALSE])>0; test <- colSums(m[b,,drop=FALSE])>0
+      sum(seen & test)/sum(test)
+    },numeric(1))
+    setNames(vals,GROUPS)
+  }
+  fit_scenario <- function(d, scale, label, res, threshold, weighting, do_cv) {
+    initial <- c(Pooled=nrow(d),setNames(vapply(GROUPS,function(g)as.integer(sum(d$Group==g)),integer(1)),GROUPS)); d <- prepare(d)
+    if (!nrow(d) || !setequal(as.character(d$Group),GROUPS)) return(NULL)
+    w <- if(weighting=="Incidence") d$richness else rep(1,nrow(d))
+    z <- standardize(d)$train
+    estimator <- if(scale=="Species") "ML" else "Fractional_logit"
+    fits <- lapply(formulas,function(f) fit_one(z,f,scale,estimator,w))
+    pred <- lapply(fits,function(x) if(is.null(x$fit)) rep(NA_real_,nrow(d)) else fitted(x$fit))
+    base <- pred$Group; null <- pred$Null
+    rows <- list(); contributions <- list()
+    for (nm in names(formulas)) for (g in names(subsets(d))) {
+      j <- subsets(d)[[g]]; a <- fits[[nm]]; pp <- pred[[nm]][j]
+      dd <- if(all(is.finite(pp))) sum(w[j]*dev(d$y[j],pp)) else NA_real_
+      dn <- sum(w[j]*dev(d$y[j],null[j])); dg <- sum(w[j]*dev(d$y[j],base[j]))
+      rows[[length(rows)+1L]] <- data.table(Scale=scale,Scenario=label,Resolution=res,Min_species=threshold,Weighting=weighting,Group=g,
+        Model=nm,Formula=paste(deparse(formulas[[nm]]),collapse=" "),n_units=length(j),n_input=initial[[g]],n_dropped_common=initial[[g]]-length(j),
+        n_incidences=sum(d$richness[j]),status=a$status,n_parameters=if(is.null(a$fit)) NA_integer_ else length(coef(a$fit)),
+        deviance=dd,null_deviance=dn,group_deviance=dg,explained_null=if(dn>0) 1-dd/dn else NA_real_,
+        improvement_over_group=if(dg>0) 1-dd/dg else NA_real_,AIC=if(scale=="Species" && g=="Pooled" && !is.null(a$fit)) AIC(a$fit) else NA_real_)
+    }
+    model_rows <- rbindlist(rows)
+    for (i in seq_len(nrow(contrasts))) for (g in names(subsets(d))) {
+      j <- subsets(d)[[g]]; c0 <- contrasts[i]; p0 <- pred[[c0$Reduced]][j]; p1 <- pred[[c0$Full]][j]
+      d0 <- sum(w[j]*dev(d$y[j],p0)); d1 <- sum(w[j]*dev(d$y[j],p1)); dg <- sum(w[j]*dev(d$y[j],base[j]))
+      contributions[[length(contributions)+1L]] <- cbind(data.table(Scale=scale,Scenario=label,Resolution=res,Min_species=threshold,Weighting=weighting,Group=g),c0,
+        data.table(n_units=length(j),deviance_reduced=d0,deviance_full=d1,delta_deviance=d0-d1,
+        delta_per_weight=(d0-d1)/sum(w[j]),fraction_group_deviance=if(is.finite(dg)&&dg>0) (d0-d1)/dg else NA_real_))
+    }
+    cv <- list(); fold_qc <- list(); predictions <- list()
+    if (do_cv) {
+      folds <- make_folds(d,scale); block <- folds$block; d[, block := block]
+      h <- if(scale=="Assemblage") d09$results[[as.character(res)]] else NULL
+      # Bias reduction stabilizes small species training sets; use it for every CV candidate.
+      cv_estimator <- if(scale=="Species") "Bias_reduced" else "Fractional_logit"
+      for (b in sort(unique(block))) {
+        iv <- which(block==b); it <- which(block!=b)
+        if (!is.null(folds$distances)) it <- it[apply(folds$distances[it,iv,drop=FALSE],1,min)>=BUFFER_KM]
+        nearest <- if(!is.null(folds$distances)&&length(it)) min(folds$distances[it,iv,drop=FALSE]) else NA_real_
+        if (length(intersect(it,iv)) || (!is.null(folds$distances) && length(it) &&
+            (!is.finite(nearest) || nearest<BUFFER_KM-1e-8))) stop("Invalid CV split.")
+        seen <- overlap(d,it,iv,h)
+        fold_qc[[length(fold_qc)+1L]] <- data.table(Scenario=label,Fold=b,n_train=length(it),n_test=length(iv),
+          n_train_biv=sum(d$Group[it]==GROUPS[1]),n_train_bra=sum(d$Group[it]==GROUPS[2]),
+          nearest_train_km=nearest,
+          fraction_test_species_seen=if(all(is.na(seen))) NA_real_ else mean(seen,na.rm=TRUE),
+          fraction_test_species_seen_Bivalvia=unname(seen[GROUPS[1]]),
+          fraction_test_species_seen_Brachiopoda=unname(seen[GROUPS[2]]))
+        if (!length(it)) {
+          for (nm in names(formulas)) predictions[[length(predictions)+1L]] <- data.table(Model=nm,id=d$id[iv],Group=as.character(d$Group[iv]),Fold=b,y=d$y[iv],weight=w[iv],p=NA_real_,status="No_training_rows")
+          next
+        }
+        zz <- standardize(d[it],d[iv])
+        for (nm in names(formulas)) {
+          a <- fit_one(zz$train,formulas[[nm]],scale,cv_estimator,w[it])
+          pp <- if(is.null(a$fit)) rep(NA_real_,length(iv)) else tryCatch(as.numeric(predict(a$fit,newdata=zz$test,type="response")),error=function(e) rep(NA_real_,length(iv)))
+          valid_p <- length(pp)==length(iv) && all(is.finite(pp) & pp>=0 & pp<=1)
+          if (!valid_p) pp <- rep(NA_real_,length(iv))
+          predictions[[length(predictions)+1L]] <- data.table(Model=nm,id=d$id[iv],Group=as.character(d$Group[iv]),Fold=b,y=d$y[iv],weight=w[iv],p=pp,
+             status=if(!is.null(a$fit) && !valid_p) "Prediction_failed" else a$status)
+        }
+      }
+      pp <- rbindlist(predictions)
+      if (anyDuplicated(pp,by=c("Model","id")) || nrow(pp)!=nrow(d)*length(formulas) ||
+           !setequal(pp$id,d$id)) stop("CV prediction keys differ from the cohort.")
+      for (i in seq_len(nrow(contrasts))) for (g in names(subsets(d))) {
+        c0 <- contrasts[i]; jj <- subsets(d)[[g]]; ids <- d$id[jj]
+        a <- pp[Model==c0$Full & id %in% ids]; b <- pp[Model==c0$Reduced & id %in% ids]
+        setorder(a,id); setorder(b,id)
+        good <- nrow(a)==length(ids) && nrow(b)==length(ids) && identical(a$id,b$id) &&
+           identical(a$Fold,b$Fold) && identical(a$y,b$y) && identical(a$weight,b$weight) &&
+           all(is.finite(a$p)) && all(is.finite(b$p))
+        cv[[length(cv)+1L]] <- cbind(data.table(Scale=scale,Scenario=label,Resolution=res,Min_species=threshold,Weighting=weighting,Group=g),c0,
+          data.table(estimator=cv_estimator,n_expected=length(ids),n_pred_full=sum(is.finite(a$p)),n_pred_reduced=sum(is.finite(b$p)),
+            status=if(good) "Complete" else "Incomplete_predictions",
+            logloss_full=if(good) weighted(loss(a$y,a$p),a$weight) else NA_real_,
+            logloss_reduced=if(good) weighted(loss(b$y,b$p),b$weight) else NA_real_,
+            delta_logloss=if(good) weighted(loss(b$y,b$p)-loss(a$y,a$p),a$weight) else NA_real_,
+            delta_Brier=if(good) weighted((b$y-b$p)^2-(a$y-a$p)^2,a$weight) else NA_real_))
+      }
+    }
+    list(data=d,models=model_rows,contributions=rbindlist(contributions),fits=fits,
+      cv=rbindlist(cv),fold_qc=rbindlist(fold_qc),predictions=rbindlist(predictions))
+  }
+  results <- list(); scenario_qc <- list()
+  run <- function(d,scale,label,res=NA_integer_,threshold=NA_integer_,weighting="Equal",do_cv=FALSE) {
+    message("11 | ",label)
+    a <- fit_scenario(d,scale,label,res,threshold,weighting,do_cv)
+    scenario_qc[[label]] <<- data.table(Scenario=label,Scale=scale,Resolution=res,Min_species=threshold,Weighting=weighting,
+      n_input=nrow(d),n_used=if(is.null(a)) 0L else nrow(a$data),status=if(is.null(a)) "Insufficient_common_cohort" else "Computed")
+    if (!is.null(a)) results[[label]] <<- a
+  }
+  run(sp,"Species","Species_primary",do_cv=TRUE)
+  if (is.null(results$Species_primary)) stop("No primary species cohort.")
+  # Verify the original core GLM on the complete species cohort.
+  a <- results$Species_primary$fits$Core$fit
+  j <- match(results$Species_primary$data$id, sp$id)
+  if (length(j)!=nrow(sp) || anyNA(j) || anyDuplicated(j) || is.null(a) ||
+      abs(deviance(a)-deviance(model08))>1e-6 ||
+      max(abs(as.numeric(fitted(a))-as.numeric(fitted(model08))[j]))>1e-7)
+    stop("Primary GLM does not reproduce 08 on the same species.")
+  for (res in c(3L,4L,5L)) {
+    h <- hex[[as.character(res)]]
+    for (k in if(res==4L) c(1L,2L,3L,5L,10L) else 1L) {
+      if (any(table(factor(h[n_species>=k,Group],levels=GROUPS))<10)) {
+        label <- paste0("H3_",res,"_min",k)
+        scenario_qc[[label]] <- data.table(Scenario=label,Scale="Assemblage",Resolution=res,Min_species=k,Weighting="Equal",
+          n_input=nrow(h[n_species>=k]),n_used=0L,status="Insufficient_clade_H3")
+        next
+      }
+      run(h[n_species>=k],"Assemblage",paste0("H3_",res,"_min",k),res,k,"Equal",do_cv=res==4L && k==1L)
+    }
+  }
+  run(hex[["4"]],"Assemblage","H3_4_incidence",4L,1L,"Incidence",do_cv=TRUE)
+  # Repeat the top-three deletion from 10; keep environmental summaries fixed.
+  deleted <- list(); retained <- list(); top3_audit <- list()
+  for (g in GROUPS) {
+    m <- d09$results[["4"]]$incidence_matrices[[g]]
+    top <- head(order(-colSums(m),colnames(m)),3L)
+    t <- tr[Group==g][match(colnames(m),Accepted_name),Binary_Trait]
+    m2 <- m[,-top,drop=FALSE]; keep <- rowSums(m2)>0
+    a <- hex[["4"]][Group==g][match(rownames(m)[keep],h3)]
+    retained[[g]] <- copy(a)
+    a[, `:=`(n_species=rowSums(m2[keep,,drop=FALSE]),n_ornamented=drop(m2[keep,,drop=FALSE]%*%t[-top]))]
+    a[, `:=`(richness=n_species,y=n_ornamented/n_species,proportion_ornamented=n_ornamented/n_species)]
+    deleted[[g]] <- a
+    ref <- unique(as.data.table(d10$species_influence)[Resolution==4L & Group==g & deletion=="Top_3_occupancy",.(Accepted_name,n_H3_lost)])
+    if(nrow(ref)!=1L || ref$Accepted_name!=paste(colnames(m)[top],collapse="; ") || ref$n_H3_lost!=sum(!keep)) stop("Top-three deletion disagrees with 10.")
+    top3_audit[[g]] <- data.table(Group=g,removed=ref$Accepted_name,n_H3_lost=sum(!keep),n_H3_retained=sum(keep))
+  }
+  run(rbindlist(retained),"Assemblage","H3_4_top3_matched_before",4L,1L)
+  run(rbindlist(deleted),"Assemblage","H3_4_top3_removed",4L,1L)
+  collect <- function(v) rbindlist(lapply(results,`[[`,v),fill=TRUE)
+  model_table <- collect("models"); effects <- collect("contributions"); validation <- collect("cv")
+  fold_qc <- collect("fold_qc")
+  primary_scenarios <- c("Species_primary","H3_4_min1","H3_4_incidence")
+  for (sc in primary_scenarios) {
+    a <- results[[sc]]
+    if (is.null(a) || nrow(a$data)!=(if(sc=="Species_primary") nrow(sp) else nrow(hex[["4"]])))
+      stop("Primary model cohort changed: ",sc)
+    if (any(a$models$n_dropped_common!=0)) stop("Incomplete primary predictors: ",sc)
+  }
+  core_fit <- effects[Scenario %in% primary_scenarios & Comparison=="Core_total"]
+  core_cv <- validation[Scenario %in% primary_scenarios & Comparison=="Core_total"]
+  if (nrow(core_fit)!=9L || nrow(core_cv)!=9L || any(core_cv$status!="Complete") ||
+      any(!is.finite(core_fit$fraction_group_deviance))) stop("Incomplete core comparison.")
+  core_summary <- merge(core_fit[,.(Scale,Scenario,Group,n_units,Weighting,fraction_group_deviance,delta_deviance)],
+    core_cv[,.(Scenario,Group,delta_logloss,delta_Brier,logloss_full,logloss_reduced,status)],by=c("Scenario","Group"))
+  if (nrow(core_summary)!=9L || anyDuplicated(core_summary,by=c("Scenario","Group")) ||
+      any(abs(core_summary$delta_logloss-(core_summary$logloss_reduced-core_summary$logloss_full))>1e-10))
+    stop("Core prediction comparison failed QC.")
+  before <- results$H3_4_top3_matched_before$data; after <- results$H3_4_top3_removed$data
+  matched_vars <- c(ENV,"region_north","region_south")
+  if (!identical(before$id,after$id) || !isTRUE(all.equal(before[,matched_vars,with=FALSE],after[,matched_vars,with=FALSE],check.attributes=FALSE)))
+    stop("Top-three scenarios must use the same H3 and environment.")
+  # Keep inference from 10 separate from descriptive model contributions.
+  evidence <- copy(as.data.table(d10$tests))[Resolution==4L & Min_species==1L]
+  for (g in GROUPS) for (v in ENV) {
+    z <- hex[["4"]][Group==g]; obs <- suppressWarnings(cor(z[[v]],z$y,method="spearman"))
+    r <- evidence[Group==g & Variable==v,rho]
+    if (length(r)!=1L || !isTRUE(all.equal(obs,r,tolerance=1e-9))) stop("09/10 association mismatch.")
+  }
+  # Predictor correlations use the common cohort; they are not independent effects.
+  correlations <- lapply(results,function(x) lapply(subsets(x$data),function(j) suppressWarnings(cor(as.matrix(x$data[j,c(unname(Z),"region_north","region_south"),with=FALSE]),method="spearman"))))
+  plot_d <- effects[Scenario %in% c("Species_primary","H3_4_min1") & Group %in% GROUPS & Comparison %in% c("Marginal","Core_unique","Core_adjusted")]
+  plot_d <- merge(plot_d,validation[, .(Scenario,Group,Comparison,Variable,delta_logloss)],by=c("Scenario","Group","Comparison","Variable"),all.x=TRUE)
+  plot_d <- rbindlist(list(plot_d[,.(Scale,Group,Variable,Comparison,Metric="Fitted deviance gain per unit",Value=delta_per_weight)],
+    plot_d[,.(Scale,Group,Variable,Comparison,Metric="Held-out log-loss gain",Value=delta_logloss)]))
+  plot_d[,Variable:=factor(Variable,levels=rev(c(ENV,"Region")),
+    labels=rev(c("SFT","SST","Depth","Salinity","Chlorophyll-a","Distance to coast","Latitude","Region")))]
+  plot_d[,Comparison:=factor(Comparison,levels=c("Marginal","Core_unique","Core_adjusted"),
+    labels=c("Marginal","Core-specific","Additional"))]
+  fig <- ggplot2::ggplot(plot_d,ggplot2::aes(x=Value,y=Variable,colour=Group,shape=Comparison))+
+    ggplot2::geom_vline(xintercept=0,linetype="dashed",colour="grey65")+
+    ggplot2::geom_point(position=ggplot2::position_dodge(width=.7),size=2.4,na.rm=TRUE)+
+    ggplot2::facet_grid(Scale~Metric,scales="free_x")+ggplot2::scale_colour_manual(values=PALETTE)+
+    ggplot2::labs(x="Gain relative to the reduced model",y=NULL,colour=NULL,shape=NULL,caption="Equal weight per species or H3-clade. Held-out gain uses family or buffered spatial blocks. Negative values indicate poorer fit or prediction; missing points indicate incomplete fits. No independent-H3 inference.")+
+    ggplot2::theme_classic(base_size=11)+ggplot2::theme(legend.position="bottom",strip.background=ggplot2::element_blank())
+  bundle <- list(schema_version="11.1",results=results,model_comparisons=model_table,contributions=effects,
+    predictive_validation=validation,core_summary=core_summary,fold_qc=fold_qc,scenario_qc=rbindlist(scenario_qc),top3_audit=rbindlist(top3_audit),correlations=correlations,primary_association_evidence=evidence,
+    formulas=formulas,contrasts=contrasts,settings=list(block_km=BLOCK_KM,buffer_km=BUFFER_KM,block_crs=6933,
+      species_cv="Leave one clade-family out; bias-reduced logistic regression",spatial_cv="Leave one 500-km equal-area block out; 100-km centre buffer; same H3 in same fold",
+      weights="Equal species or H3-clade; incidence sensitivity weights by richness",region="Occupied-cell fractions; Mediterranean reference; H3 boundary cells split equally across recorded region labels",
+      caveat="Spatial holdouts predict recorded assemblages, often containing previously seen species; not prediction of new species or independent environmental causation.",
+      top3_sensitivity="Fixed environment; compare deletion with the original response on the same retained H3 cells",
+      complete_cases="All predictors and region fractions within each scenario; no outcome-based selection",
+      cv_scoring="Fractional log loss and squared error on held-out proportions; positive gain is better. Equal-H3 or richness weights as specified. Fold means are not uncertainty intervals."),
+    input_md5=hashes,source_md5=d09$source_md5,package_versions=setNames(vapply(packages,function(p)as.character(packageVersion(p)),character(1)),packages),session_info=sessionInfo())
+  for (f in paths) dir.create(dirname(f),recursive=TRUE,showWarnings=FALSE)
+  stage <- tempfile("11_stage_",tmpdir="outputs"); dir.create(stage); on.exit(unlink(stage,recursive=TRUE),add=TRUE)
+  tmp <- setNames(file.path(stage,basename(paths)),names(paths))
+  saveRDS(bundle,tmp[["bundle"]]); fwrite(model_table,tmp[["models"]],na=""); fwrite(effects,tmp[["effects"]],na=""); fwrite(validation,tmp[["cv"]],na="")
+  ggplot2::ggsave(tmp[["figure"]],fig,width=12,height=8,dpi=350,bg="white")
+  if (any(!file.exists(tmp)) || any(file.info(tmp)$size<=0) ||
+      !identical(tools::md5sum(inputs),hashes)) stop("Output staging failed or inputs changed.")
+  if (!all(file.copy(tmp,paths,overwrite=TRUE)) || !identical(unname(tools::md5sum(tmp)),unname(tools::md5sum(paths)))) stop("Output publication failed; rerun 11.")
+  message("11 | Scenario coverage:"); print(bundle$scenario_qc,nrows=Inf)
+  message("11 | Core model: fit and held-out gains versus group only:")
+  print(core_summary[,.(Scenario,Group,n_units,fraction_group_deviance,delta_logloss,delta_Brier,status)],nrows=Inf)
+  message("11 | CV coverage:"); print(fold_qc[,.(n_folds=.N,min_train=min(n_train),max_test=max(n_test),mean_species_overlap=if(all(is.na(fraction_test_species_seen))) NA_real_ else mean(fraction_test_species_seen,na.rm=TRUE)),by=Scenario])
+  message("11 | Completed. Use conditional contributions with 10 and 12; do not rank by p-values.")
+  invisible(bundle)
+}
+main()
