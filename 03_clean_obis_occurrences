@@ -1,0 +1,429 @@
+# 03 | Clean OBIS occurrence records
+# Run from the project root after scripts 01 and 02.
+# Species selection, WoRMS checks and ecological screening follow in 04.
+
+raw_file <- "outputs/02_raw_obis_all.rds"
+study_area_file <- "outputs/study_areas.rds"
+clean_file <- "outputs/03_obis_occurrences_cleaned.rds"
+audit_file <- "outputs/tables/03_occurrence_cleaning_audit.csv"
+
+regions <- c("Mediterranean", "Atl-North", "Atl-South")
+groups <- c("Brachiopoda", "Bivalvia")
+
+required_packages <- c("data.table", "sf")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages)) {
+  stop("Missing R packages: ", paste(missing_packages, collapse = ", "))
+}
+if (!sf::sf_use_s2()) {
+  stop("Enable spherical geometry with sf::sf_use_s2(TRUE), then rerun 03.")
+}
+if (!file.exists(raw_file) || !file.exists(study_area_file)) {
+  stop("Missing script 01 or 02 output. Run both scripts before 03.")
+}
+
+# Check the study regions and the Iceland exclusion.
+study_areas <- readRDS(study_area_file)
+exclusion <- attr(study_areas, "spatial_exclusion")
+if (!inherits(study_areas, "sf") ||
+    !"Region" %in% names(study_areas) ||
+    nrow(study_areas) != length(regions) ||
+    anyDuplicated(as.character(study_areas$Region)) ||
+    !setequal(as.character(study_areas$Region), regions) ||
+    is.na(sf::st_crs(study_areas)) ||
+    !is.list(exclusion) ||
+    !identical(exclusion$removed_from, "Atl-North") ||
+    !identical(exclusion$longitude_min, -16) ||
+    !identical(exclusion$longitude_max, -10) ||
+    !identical(exclusion$latitude_min_exclusive, 62)) {
+  stop("Invalid study areas or Iceland exclusion. Run script 01 again.")
+}
+study_areas <- sf::st_transform(study_areas, 4326)
+valid_geometry <- sf::st_is_valid(study_areas)
+if (any(sf::st_is_empty(study_areas)) ||
+    anyNA(valid_geometry) || !all(valid_geometry)) {
+  stop("Study-area geometry is invalid.")
+}
+
+# Match the exact geometry fingerprint generated in script 02.
+region_wkts <- setNames(vapply(regions, function(region) {
+  sf::st_as_text(sf::st_geometry(
+    study_areas[study_areas$Region == region, , drop = FALSE]
+  ))[[1L]]
+}, character(1)), regions)
+# Match both LF and CRLF signatures used by the original text-mode writes.
+signature <- paste0("OBIS broad-group query v1\n",
+                    paste(regions, region_wkts, sep = ":", collapse = "\n"), "\n")
+signature_md5 <- function(x) {
+  path <- tempfile(pattern = "obis_geometry_")
+  on.exit(unlink(path), add = TRUE)
+  writeBin(charToRaw(x), path)
+  unname(tools::md5sum(path))
+}
+geometry_hashes <- unique(c(signature_md5(signature),
+                            signature_md5(gsub("\n", "\r\n", signature, fixed = TRUE))))
+if (anyNA(geometry_hashes)) stop("Could not calculate the study-area checksum.")
+
+raw <- readRDS(raw_file)
+query_meta <- attr(raw, "obis_query_metadata")
+if (!is.data.frame(raw) ||
+    !is.list(query_meta) ||
+    length(query_meta$study_area_md5) != 1L ||
+    !query_meta$study_area_md5 %in% geometry_hashes ||
+    !identical(query_meta$n_partitions, 6L)) {
+  stop("Raw OBIS data do not match the current study geometry or six queries. Rerun script 02.")
+}
+
+dt <- data.table::as.data.table(raw)
+rm(raw)
+required_columns <- c("scientificName", "decimalLatitude",
+                      "decimalLongitude", "Region", "Group")
+missing_columns <- setdiff(required_columns, names(dt))
+if (length(missing_columns) || !nrow(dt) || anyDuplicated(names(dt))) {
+  stop("Invalid raw OBIS table; missing fields: ",
+       paste(missing_columns, collapse = ", "))
+}
+new_fields <- c("Raw_row_index", "Query_region", "species_std",
+                "OBIS_species_binomial", "depth_qc_status", ".dedup_key")
+if (any(new_fields %in% names(dt))) {
+  stop("Expected the raw output of script 02, not a previously cleaned table.")
+}
+
+dt[, Raw_row_index := .I]
+dt[, `:=`(
+  Region = as.character(Region),
+  Group = as.character(Group),
+  scientificName = as.character(scientificName)
+)]
+
+audit_steps <- list()
+add_audit <- function(stage) {
+  has_species <- "species_std" %in% names(dt)
+  counts <- dt[, .(
+    n_records = .N,
+    n_raw_names = data.table::uniqueN(scientificName, na.rm = TRUE),
+    n_species_provisional = if (has_species) {
+      data.table::uniqueN(species_std, na.rm = TRUE)
+    } else NA_integer_
+  ), by = .(Region, Group)]
+  # Pooled counts use unique names, not sums of regional richness.
+  pooled <- dt[, .(
+    n_records = .N,
+    n_raw_names = data.table::uniqueN(scientificName, na.rm = TRUE),
+    n_species_provisional = if (has_species) {
+      data.table::uniqueN(species_std, na.rm = TRUE)
+    } else NA_integer_
+  ), by = Group]
+  pooled[, Region := "All"]
+  total <- dt[, .(
+    Region = "All", Group = "All", n_records = .N,
+    n_raw_names = data.table::uniqueN(scientificName, na.rm = TRUE),
+    n_species_provisional = if (has_species) {
+      data.table::uniqueN(species_std, na.rm = TRUE)
+    } else NA_integer_
+  )]
+  counts <- data.table::rbindlist(list(counts, pooled, total), use.names = TRUE)
+  counts[, Stage := stage]
+  data.table::setcolorder(
+    counts, c("Stage", "Region", "Group", "n_records",
+              "n_raw_names", "n_species_provisional")
+  )
+  audit_steps[[length(audit_steps) + 1L]] <<- counts
+}
+if (any(dt$Region %in% "All" | dt$Group %in% "All")) {
+  stop("Unexpected pooled labels in raw query tags. Check script 02 output.")
+}
+add_audit("00_raw_OBIS")
+
+# Remove unexpected query tags and records marked absent.
+n_bad_tags <- dt[!Region %in% regions | !Group %in% groups, .N]
+dt <- dt[Region %in% regions & Group %in% groups]
+add_audit("01_expected_region_group")
+
+n_absent <- 0L
+n_status_missing <- n_status_other <- NA_integer_
+if ("occurrenceStatus" %in% names(dt)) {
+  status <- tolower(trimws(as.character(dt$occurrenceStatus)))
+  absent <- !is.na(status) & status %in% c("absent", "absence")
+  n_absent <- sum(absent)
+  n_status_missing <- sum(is.na(status) | !nzchar(status))
+  n_status_other <- sum(!is.na(status) & nzchar(status) &
+                          !status %in% c("present", "presence", "absent", "absence"))
+  dt <- dt[!absent]
+}
+add_audit("02_presence_only")
+
+dt[, `:=`(
+  decimalLatitude = suppressWarnings(as.numeric(as.character(decimalLatitude))),
+  decimalLongitude = suppressWarnings(as.numeric(as.character(decimalLongitude)))
+)]
+valid_coords <- is.finite(dt$decimalLatitude) &
+  is.finite(dt$decimalLongitude) &
+  dt$decimalLatitude >= -90 & dt$decimalLatitude <= 90 &
+  dt$decimalLongitude >= -180 & dt$decimalLongitude <= 180
+n_bad_coords <- sum(!valid_coords)
+dt <- dt[valid_coords]
+add_audit("03_valid_coordinates")
+if (!nrow(dt)) stop("No records remain after coordinate screening.")
+
+# Exclude records north of 62 N between 16 W and 10 W.
+is_iceland <- dt$decimalLatitude > 62 &
+  dt$decimalLongitude >= -16 & dt$decimalLongitude <= -10
+n_iceland <- sum(is_iceland)
+dt <- dt[!is_iceland]
+add_audit("04_Iceland_excluded")
+if (!nrow(dt)) stop("No records remain after the Iceland exclusion.")
+
+# Check coordinates against the polygons, using the original region order.
+dt[, Query_region := Region]
+points <- sf::st_as_sf(
+  as.data.frame(dt[, .(decimalLongitude, decimalLatitude)]),
+  coords = c("decimalLongitude", "decimalLatitude"), crs = 4326
+)
+study_areas <- study_areas[match(regions, study_areas$Region), ]
+hits <- sf::st_intersects(points, study_areas)
+n_boundary_ties <- sum(lengths(hits) > 1L)
+region_idx <- vapply(hits, function(x) {
+  if (length(x)) x[[1L]] else NA_integer_
+}, integer(1))
+n_outside <- sum(is.na(region_idx))
+inside <- !is.na(region_idx)
+dt <- dt[inside]
+dt[, Region := as.character(study_areas$Region[region_idx[inside]])]
+n_region_reassigned <- sum(dt$Region != dt$Query_region)
+rm(points, hits, region_idx, inside)
+add_audit("05_inside_study_polygons")
+if (!nrow(dt)) stop("No records remain inside the study regions.")
+
+if (any(dt$decimalLatitude > 62 & dt$decimalLongitude >= -16 &
+        dt$decimalLongitude <= -10)) {
+  stop("Iceland exclusion QC failed after spatial assignment.")
+}
+
+# Extract provisional species names for K90. WoRMS checks follow in 04.
+to_binomial <- function(x) {
+  x <- trimws(gsub("\\s+", " ", as.character(x)))
+  pieces <- regmatches(x, regexec(
+    "^([A-Z][[:alpha:]-]+) ([a-z][[:alpha:]-]+)(?=$|\\s|\\(|,)",
+    x, perl = TRUE
+  ))
+  vapply(pieces, function(z) {
+    if (length(z) >= 3L) paste(z[2L], z[3L]) else NA_character_
+  }, character(1))
+}
+
+dt[, species_std := to_binomial(scientificName)]
+uncertain <- grepl(
+  "(?i)(?:^|\\s)(?:cf\\.?|aff\\.?|sp\\.?|spp\\.?|indet\\.?)(?=\\s|$)",
+  dt$scientificName, perl = TRUE
+)
+uncertain[is.na(uncertain)] <- TRUE
+valid_species <- !is.na(dt$species_std) & !uncertain
+n_uncertain_names <- sum(uncertain)
+n_other_names <- sum(!valid_species & !uncertain)
+dt <- dt[valid_species]
+add_audit("06_species_level_names")
+if (!nrow(dt)) stop("No provisional species-level names remain.")
+
+# Keep both names for review; a difference may reflect a synonym.
+n_name_mismatches <- NA_integer_
+if ("species" %in% names(dt)) {
+  dt[, OBIS_species_binomial := to_binomial(species)]
+  n_name_mismatches <- dt[
+    !is.na(OBIS_species_binomial) & OBIS_species_binomial != species_std,
+    .N
+  ]
+}
+
+# Keep the original ID rule. Records without IDs are not deduplicated.
+n_duplicate_ids <- 0L
+n_missing_id <- n_missing_dataset_id <- n_duplicates_missing_dataset <- NA_integer_
+if ("id" %in% names(dt)) {
+  record_id <- trimws(as.character(dt$id))
+  has_id <- !is.na(record_id) & nzchar(record_id) &
+    !tolower(record_id) %in% c("na", "null")
+  dataset_id <- if ("datasetID" %in% names(dt)) {
+    as.character(dt$datasetID)
+  } else rep("", nrow(dt))
+  n_missing_id <- sum(!has_id)
+  missing_dataset <- is.na(dataset_id) | !nzchar(trimws(dataset_id)) |
+    tolower(trimws(dataset_id)) %in% c("na", "null")
+  n_missing_dataset_id <- sum(missing_dataset)
+  dataset_id[is.na(dataset_id)] <- ""
+  dt[, .dedup_key := NA_character_]
+  dt[has_id, .dedup_key := paste(dataset_id[has_id], record_id[has_id], sep = "::")]
+
+  duplicates <- !is.na(dt$.dedup_key) & duplicated(dt$.dedup_key)
+  n_duplicates_missing_dataset <- sum(duplicates & missing_dataset)
+  if (n_duplicates_missing_dataset > 0L) {
+    warning("Some repeated IDs lack a dataset ID. Review the ID audit.")
+  }
+  if (any(duplicates)) {
+    # Only repeated keys need an identity check.
+    repeated_keys <- unique(dt$.dedup_key[duplicates])
+    identity <- dt[.dedup_key %in% repeated_keys, .(
+      n_identity = data.table::uniqueN(paste(
+        Group, scientificName, decimalLongitude, decimalLatitude, sep = "|"
+      ))
+    ), by = .dedup_key]
+    n_conflicts <- identity[n_identity > 1L, .N]
+    if (n_conflicts) {
+      stop(n_conflicts, " duplicated OBIS IDs contain conflicting taxon/coordinate identities; review raw records.")
+    }
+    n_duplicate_ids <- sum(duplicates)
+    dt <- dt[!duplicates]
+  }
+  dt[, .dedup_key := NULL]
+}
+add_audit("07_unique_consistent_OBIS_ID")
+
+# Keep reported depths for later comparison with raster depth.
+# No depth filter is applied here.
+min_depth <- if ("minimumDepthInMeters" %in% names(dt)) {
+  suppressWarnings(as.numeric(as.character(dt$minimumDepthInMeters)))
+} else rep(NA_real_, nrow(dt))
+max_depth <- if ("maximumDepthInMeters" %in% names(dt)) {
+  suppressWarnings(as.numeric(as.character(dt$maximumDepthInMeters)))
+} else rep(NA_real_, nrow(dt))
+invalid_depth <- (is.finite(min_depth) & min_depth < 0) |
+  (is.finite(max_depth) & max_depth < 0) |
+  (is.finite(min_depth) & is.finite(max_depth) & min_depth > max_depth)
+has_depth <- is.finite(min_depth) | is.finite(max_depth)
+# Non-numeric or infinite values are counted separately from missing values.
+bad_depth_value <- function(field, value) {
+  if (!field %in% names(dt)) return(rep(FALSE, nrow(dt)))
+  x <- trimws(as.character(dt[[field]]))
+  !is.na(x) & nzchar(x) & !tolower(x) %in% c("na", "null", "nan") &
+    !is.finite(value)
+}
+malformed_depth <- bad_depth_value("minimumDepthInMeters", min_depth) |
+  bad_depth_value("maximumDepthInMeters", max_depth)
+dt[, depth_qc_status := data.table::fifelse(
+  invalid_depth, "invalid_depth_range",
+  data.table::fifelse(has_depth, "depth_reported", "depth_missing")
+)]
+
+# Check record losses across all cleaning stages.
+losses <- c(n_bad_tags, n_absent, n_bad_coords, n_iceland, n_outside,
+            n_uncertain_names + n_other_names, n_duplicate_ids)
+audit <- data.table::rbindlist(audit_steps, use.names = TRUE, fill = TRUE)
+pooled_counts <- audit[Region == "All" & Group == "All", n_records]
+if (length(pooled_counts) != length(losses) + 1L ||
+    any(-diff(pooled_counts) != losses) || tail(pooled_counts, 1L) != nrow(dt)) {
+  stop("Record counts do not balance across cleaning stages.")
+}
+audit[, n_records_removed := NA_integer_]
+audit[Region == "All" & Group == "All",
+      n_records_removed := c(0L, as.integer(losses))]
+
+# One audit file for the cleaning steps and checks.
+audit[, `:=`(Metric = NA_character_, Value = NA_real_)]
+diagnostics <- data.table::data.table(
+  Stage = "QC", Region = NA_character_, Group = NA_character_,
+  n_records = NA_integer_, n_raw_names = NA_integer_,
+  n_species_provisional = NA_integer_,
+  Metric = c("unexpected_query_tags", "absent_records", "invalid_coordinates", "Iceland_sector_records_removed",
+             "outside_study_polygons", "shared_boundary_ties",
+             "region_reassignments", "uncertain_identifications",
+             "other_non_binomial_names", "OBIS_name_disagreements",
+             "duplicate_OBIS_ID_records_removed", "invalid_depth_ranges",
+             "missing_depth", "download_geometry_md5_matches_01",
+             "missing_occurrence_status_before_filter", "other_occurrence_status_before_filter",
+             "missing_id_before_deduplication", "missing_dataset_id_before_deduplication",
+             "duplicate_ids_removed_missing_dataset_id", "malformed_depth_values"),
+  Value = as.numeric(c(n_bad_tags, n_absent, n_bad_coords, n_iceland, n_outside,
+                       n_boundary_ties, n_region_reassigned, n_uncertain_names,
+                       n_other_names, n_name_mismatches, n_duplicate_ids,
+                       sum(invalid_depth), sum(!has_depth & !invalid_depth), 1,
+                       n_status_missing, n_status_other, n_missing_id, n_missing_dataset_id,
+                       n_duplicates_missing_dataset, sum(malformed_depth)))
+)
+# Final counts by clade, after ID deduplication.
+final_qc <- lapply(groups, function(group) {
+  fields <- intersect(c("species_std", "OBIS_species_binomial",
+                        "depth_qc_status", "basisOfRecord"), names(dt))
+  d <- dt[Group == group, ..fields]
+  mismatch <- if ("OBIS_species_binomial" %in% names(d)) {
+    sum(!is.na(d$OBIS_species_binomial) & d$OBIS_species_binomial != d$species_std)
+  } else NA_integer_
+  mismatch_species <- if ("OBIS_species_binomial" %in% names(d)) {
+    d[!is.na(OBIS_species_binomial) & OBIS_species_binomial != species_std,
+      data.table::uniqueN(species_std)]
+  } else NA_integer_
+  basis <- if ("basisOfRecord" %in% names(d)) {
+    tolower(gsub("[^[:alnum:]]", "", as.character(d$basisOfRecord)))
+  } else rep(NA_character_, nrow(d))
+  basis[basis %in% c("", "na", "null", "unknown", "notprovided", "unspecified")] <- NA_character_
+  fossil <- if (all(is.na(basis))) NA_integer_ else sum(basis == "fossilspecimen", na.rm = TRUE)
+  data.table::data.table(
+    Stage = "QC_final", Region = "All", Group = group,
+    Metric = c("OBIS_name_disagreements_final", "species_with_name_disagreements",
+               "records_without_OBIS_species_binomial",
+               "depth_reported", "depth_missing", "invalid_depth_ranges",
+               "explicit_fossil_specimen_records", "basis_of_record_known",
+               "basis_of_record_missing"),
+    Value = as.numeric(c(mismatch, mismatch_species,
+                         if ("OBIS_species_binomial" %in% names(d)) {
+                           sum(is.na(d$OBIS_species_binomial))
+                         } else nrow(d),
+                         sum(d$depth_qc_status == "depth_reported"),
+                         sum(d$depth_qc_status == "depth_missing"),
+                         sum(d$depth_qc_status == "invalid_depth_range"), fossil,
+                         sum(!is.na(basis)), sum(is.na(basis))))
+  )
+})
+audit <- data.table::rbindlist(c(list(audit, diagnostics), final_qc),
+                              use.names = TRUE, fill = TRUE)
+if (any(audit[Metric == "explicit_fossil_specimen_records", Value] > 0, na.rm = TRUE)) {
+  warning("Explicit fossil records remain. Review before finalising the living-species dataset.")
+}
+
+if (!all(groups %in% unique(dt$Group)) ||
+    anyNA(dt$species_std) || anyDuplicated(dt$Raw_row_index) ||
+    is.unsorted(dt$Raw_row_index, strictly = TRUE) ||
+    any(!dt$Region %in% regions) ||
+    any(!dt$Group %in% groups)) {
+  stop("Final occurrence dataset failed clade, region, or species QC.")
+}
+dir.create(dirname(clean_file), recursive = TRUE, showWarnings = FALSE)
+dir.create(dirname(audit_file), recursive = TRUE, showWarnings = FALSE)
+# Keep the existing cleaned snapshot if it matches this run.
+if (file.exists(clean_file)) {
+  invisible(gc())
+  previous <- readRDS(clean_file)
+  same_data <- is.data.frame(previous) && nrow(previous) == nrow(dt) &&
+    identical(names(previous), names(dt)) &&
+    all(vapply(names(dt), function(field) {
+      identical(previous[[field]], dt[[field]])
+    }, logical(1)))
+  if (!same_data) {
+    stop("Cleaned data differ from the existing RDS. Keep the original file and ",
+         "review the differences before rebuilding scripts 04 onward.")
+  }
+  rm(previous)
+  message("03 | Existing cleaned dataset retained; all columns match.")
+} else {
+  temporary <- tempfile(pattern = ".obis_clean_", tmpdir = dirname(clean_file),
+                        fileext = ".rds")
+  saveRDS(dt, temporary)
+  if (file.exists(clean_file) || !file.rename(temporary, clean_file)) {
+    unlink(temporary)
+    stop("Could not save cleaned dataset without replacing an existing file.")
+  }
+}
+data.table::fwrite(audit, audit_file, na = "")
+
+message("03 | Cleaned records: ", format(nrow(dt), big.mark = ","),
+        "; provisional species: ", data.table::uniqueN(dt$species_std))
+message("03 | Iceland records excluded: ", n_iceland,
+        "; outside current polygons: ", n_outside)
+message("03 | Name disagreements (before ID deduplication): ", n_name_mismatches)
+message("03 | Duplicate IDs removed: ", n_duplicate_ids)
+message("03 | Records by clade:")
+print(dt[, .(n_records = .N, n_species = data.table::uniqueN(species_std)),
+         by = Group][order(Group)])
+message("03 | Analysis input for 04: ", clean_file)
+message("03 | QC audit: ", audit_file)
+print(audit[Stage == "QC_final", .(Group, Metric, Value)])
