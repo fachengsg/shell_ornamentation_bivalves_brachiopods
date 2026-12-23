@@ -1,0 +1,429 @@
+# 12 | Cross-clade and cross-scale synthesis
+# Run after 08–11. Keep inference and descriptive comparisons separate.
+
+main <- function() {
+  files <- c(`08` = "outputs/08_species_environment_models.rds",
+             `09` = "outputs/09_descriptive_ornamentation.rds",
+             `10` = "outputs/10_spatial_residual_diagnostics.rds",
+             `11` = "outputs/11_environmental_contributions.rds")
+  paths <- c(bundle = "outputs/12_cross_clade_scale_synthesis.rds",
+    prevalence = "outputs/tables/12_scale_prevalence.csv",
+    paired = "outputs/tables/12_paired_assemblages.csv",
+    contrasts = "outputs/tables/12_paired_environment_contrasts.csv",
+    evidence = "outputs/tables/12_cross_scale_evidence.csv",
+    paired_figure = "outputs/figures/12_paired_assemblages.png",
+    synthesis_figure = "outputs/figures/12_cross_scale_associations.png")
+  GROUPS <- c("Bivalvia", "Brachiopoda")
+  ENV <- c("SFT", "SST", "Depth", "Salinity", "Chlorophyll", "Distance_to_coast_km", "Latitude")
+  LABELS <- setNames(c("Seafloor temperature", "Sea-surface temperature", "Depth", "Bottom salinity",
+                       "Surface chlorophyll-a", "Distance to coast", "Latitude"), ENV)
+  LOG <- c("Depth", "Chlorophyll", "Distance_to_coast_km")
+  PALETTE <- c(Bivalvia = "#237A4B", Brachiopoda = "#8753A1")
+  RES <- c(3L, 4L, 5L); PRIMARY <- 4L
+  THRESHOLDS <- c(1L, 2L, 3L, 5L, 10L)
+  MIN_PAIRS <- 10L; BLOCK_KM <- 500; SEED <- 20261027L; B <- 1999L
+  packages <- c("data.table", "ggplot2", "sf", "h3jsr", "patchwork")
+  missing <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
+  if (length(missing)) stop("Missing packages: ", paste(missing, collapse = ", "))
+  suppressPackageStartupMessages(library(data.table))
+  if (!all(file.exists(files))) stop("Run 08–11 first.")
+  direct_hash <- tools::md5sum(unname(files))
+  d <- lapply(files, readRDS); d08 <- d[["08"]]; d09 <- d[["09"]]; d10 <- d[["10"]]; d11 <- d[["11"]]
+  inputs <- unique(c(unname(files), unlist(lapply(d, function(x) names(x$input_md5)), use.names = FALSE)))
+  if (!all(file.exists(inputs))) stop("Missing upstream files: ", paste(inputs[!file.exists(inputs)], collapse = ", "))
+  hashes <- tools::md5sum(inputs)
+  if (!identical(hashes[unname(files)], direct_hash)) stop("An input changed while reading.")
+  for (b in d) {
+    if (!length(b$input_md5) || !identical(hashes[names(b$input_md5)], b$input_md5)) stop("Stale upstream result. Rerun the affected script.")
+    if (!identical(b$source_md5, d08$source_md5)) stop("Different data snapshots.")
+  }
+  if (!identical(d09$schema_version, "09.1") || !identical(d10$schema_version, "10.1") ||
+      !identical(d11$schema_version, "11.1") || !isTRUE(d09$primary_resolution == PRIMARY) ||
+      !setequal(d09$resolutions, RES) || !setequal(d09$richness_thresholds, THRESHOLDS) ||
+      !isTRUE(d09$primary_depth_limit_m == 1000) || !identical(d09$environmental_filter$require_SST, FALSE)) stop("Unexpected upstream settings.")
+  if (!all(c("occupancy_shift","species_occupancy","occupancy_summary","tci_0_1_summary") %in% names(d09)) ||
+      !"n_family_draws" %in% names(d10$tests) || is.null(d11$core_summary))
+    stop("Run the final versions of 09-11.")
+  if (!identical(as.character(packageVersion("h3jsr")),unname(d09$package_versions["h3jsr"])))
+    stop("Use the same h3jsr version as 09.")
+  require_cols <- function(x, cols) if (!all(cols %in% names(x))) stop("Missing columns: ", paste(setdiff(cols, names(x)), collapse = ", "))
+  same_num <- function(x, y) isTRUE(all.equal(as.numeric(x), as.numeric(y), tolerance = 1e-9))
+  sp <- copy(as.data.table(d08$species_environment)); tr <- copy(as.data.table(d09$species_traits))
+  sp[, Group := as.character(Group)]; tr[, Group := as.character(Group)]
+  tk <- c("Group", "Accepted_name", "Binary_Trait", "TCI_score", "Family")
+  require_cols(sp, c(tk, ENV)); require_cols(tr, tk)
+  if (anyDuplicated(sp, by = tk[1:2]) || anyDuplicated(tr, by = tk[1:2]) || !fsetequal(sp[, ..tk], tr[, ..tk]) ||
+      anyNA(tr$Binary_Trait) || any(!tr$Binary_Trait %in% 0:1)) stop("Species traits differ between 08 and 09.")
+  cor_safe <- function(x, y) {
+    ok <- is.finite(x) & is.finite(y)
+    if (sum(ok) < 3L || uniqueN(x[ok]) < 2L || uniqueN(y[ok]) < 2L) return(NA_real_)
+    cor(x[ok], y[ok], method = "spearman")
+  }
+  slope <- function(x, y) {
+    ok <- is.finite(x) & is.finite(y)
+    if (sum(ok) < 3L || uniqueN(x[ok]) < 2L) return(NA_real_)
+    cov(x[ok], y[ok])/var(x[ok])
+  }
+  limits <- function(x) if (any(is.finite(x))) range(x[is.finite(x)]) else c(NA_real_, NA_real_)
+  p_random <- function(obs, draws) {
+    z <- draws[is.finite(draws)]
+    if (!is.finite(obs) || length(z) < 0.95 * B) return(NA_real_)
+    (1 + sum(abs(z) >= abs(obs) - 1e-12))/(1 + length(z))
+  }
+  block_ids <- function(ids) {
+    if (!length(ids)) return(character())
+    xy <- sf::st_coordinates(h3jsr::cell_to_point(ids, simple = TRUE))[,1:2,drop=FALSE]
+    p <- sf::st_as_sf(data.frame(lon=xy[,1],lat=xy[,2]), coords=c("lon","lat"), crs=4326)
+    z <- sf::st_coordinates(sf::st_transform(p, 6933))
+    paste(floor(z[,1]/(BLOCK_KM*1000)), floor(z[,2]/(BLOCK_KM*1000)), sep=":")
+  }
+  traits_for <- function(m, g) {
+    t <- tr[Group == g][match(colnames(m), Accepted_name), Binary_Trait]
+    if (anyNA(t)) stop("Unmatched incidence columns.")
+    as.numeric(t)
+  }
+  # Rebuild the strict shared-cell assemblages, not just the geographic intersection.
+  shared_matrix <- function(h, ids, g) {
+    m <- h$incidence_matrices[[g]]
+    z <- unique(as.data.table(h$shared_incidence)[Group == g, .(h3, Accepted_name)])
+    out <- matrix(0L, length(ids), ncol(m), dimnames = list(ids, colnames(m)))
+    if (nrow(z)) {
+      ij <- cbind(match(z$h3, ids), match(z$Accepted_name, colnames(m)))
+      if (anyNA(ij)) stop("Shared incidence has unknown keys.")
+      out[ij] <- 1L
+    }
+    out
+  }
+  pair_set <- function(h, ids, matrices, environment) {
+    ids <- sort(ids)
+    m <- lapply(matrices, function(x) x[ids,,drop=FALSE])
+    e <- copy(as.data.table(environment)); require_cols(e, c("h3", ENV))
+    if (anyDuplicated(e, by="h3")) stop("Duplicate paired environment keys.")
+    e <- e[match(ids,h3), c("h3",ENV), with=FALSE]
+    if (!identical(e$h3,ids)) stop("Missing paired environment.")
+    p <- e
+    for (g in GROUPS) {
+      n <- rowSums(m[[g]]); o <- drop(m[[g]] %*% traits_for(m[[g]],g))
+      if (any(n <= 0)) stop("Empty paired assemblage.")
+      p[, (paste0("n_",g)) := n]; p[, (paste0("o_",g)) := o]; p[, (paste0("p_",g)) := o/n]
+    }
+    p[, delta := p_Brachiopoda - p_Bivalvia]
+    p[, block := block_ids(ids)]
+    list(data=p, matrices=m)
+  }
+  subset_pair <- function(x, ids) {
+    list(data=copy(x$data[match(ids,h3)]), matrices=lapply(x$matrices,function(m) m[ids,,drop=FALSE]))
+  }
+  # Prevalence uses three distinct denominators.
+  prevalence <- sp[, .(n_species=.N,n_ornamented=sum(Binary_Trait),prevalence=mean(Binary_Trait)),by=Group]
+  prevalence[, `:=`(Unit="Unique species",Resolution=NA_integer_,Min_species=NA_integer_,n_H3=NA_integer_,n_incidences=NA_integer_)]
+  cvg <- as.data.table(d09$coverage)
+  prevalence <- rbindlist(list(prevalence,
+    cvg[,.(Group,Unit="Equal H3",Resolution,Min_species,n_H3=n_H3_meeting_threshold,n_incidences=n_species_H3_incidences,prevalence=mean_cell_prevalence)],
+    cvg[,.(Group,Unit="Species-H3 incidence",Resolution,Min_species,n_H3=n_H3_meeting_threshold,n_incidences=n_species_H3_incidences,prevalence=incidence_prevalence)]),fill=TRUE)
+  # Check the occupancy decomposition against the three prevalence denominators.
+  shift <- copy(as.data.table(d09$occupancy_shift))
+  occ <- copy(as.data.table(d09$species_occupancy))
+  if (nrow(shift)!=6L || anyDuplicated(shift,by=c("Resolution","Group")) ||
+      anyDuplicated(occ,by=c("Resolution","Group","Accepted_name"))) stop("Invalid occupancy keys.")
+  for (i in seq_len(nrow(shift))) {
+    res0 <- shift$Resolution[i]; g0 <- shift$Group[i]
+    z <- shift[i]; a <- occ[Resolution==res0 & Group==g0]
+    m <- d09$results[[as.character(res0)]]$incidence_matrices[[g0]]
+    a <- a[match(colnames(m),Accepted_name)]
+    ref <- cvg[Resolution==res0 & Group==g0 & Min_species==1L]
+    if (nrow(ref)!=1L || anyNA(a$Accepted_name) || !same_num(a$n_H3_occupied,colSums(m)) ||
+        !same_num(a$Binary_Trait,traits_for(m,g0)) ||
+        !same_num(z$species_prevalence,mean(a$Binary_Trait)) ||
+        !same_num(z$incidence_prevalence,ref$incidence_prevalence) ||
+        !same_num(z$equal_H3_prevalence,ref$mean_cell_prevalence) ||
+        !same_num(z$incidence_prevalence-z$species_prevalence,z$occupancy_covariance_term) ||
+        !same_num(z$incidence_prevalence-z$equal_H3_prevalence,z$richness_covariance_term))
+      stop("Occupancy decomposition differs from incidence or coverage.")
+  }
+  tci <- copy(as.data.table(d09$tci_0_1_summary))
+  if (nrow(tci)!=16L || anyDuplicated(tci,by=c("Scope","Group","Variable"))) stop("Incomplete TCI sensitivity.")
+  ck_tci <- merge(tci[Scope=="Full"],as.data.table(d09$associations)[Resolution==PRIMARY & Min_species==1L &
+    Response=="proportion_ornamented" & Variable %in% c("SFT","Depth"),.(Group,Variable,n_pairs,spearman_rho)],
+    by=c("Group","Variable"),suffixes=c("_tci","_09"))
+  if (nrow(ck_tci)!=4L || any(ck_tci$n_pairs_tci!=ck_tci$n_pairs_09) ||
+      !same_num(ck_tci$rho,ck_tci$spearman_rho)) stop("TCI full reference differs from 09.")
+  pair_sets <- list(); pair_rows <- list(); contrast_rows <- list(); null_draws <- list()
+  set.seed(SEED, kind="Mersenne-Twister", normal.kind="Inversion", sample.kind="Rejection")
+  for (res in RES) {
+    message("12 | H3 resolution ",res)
+    h <- d09$results[[as.character(res)]]; paired <- as.data.table(h$paired)
+    ids <- sort(intersect(rownames(h$incidence_matrices[[GROUPS[1]]]),rownames(h$incidence_matrices[[GROUPS[2]]])))
+    if (!setequal(ids,paired$h3) || anyDuplicated(paired,by="h3")) stop("Paired H3 keys differ from 09.")
+    full <- pair_set(h,ids,h$incidence_matrices,h$pooled_environment)
+    pp <- paired[match(ids,h3)]
+    if (!same_num(full$data$p_Bivalvia,pp$proportion_ornamented_Bivalvia) ||
+        !same_num(full$data$p_Brachiopoda,pp$proportion_ornamented_Brachiopoda) ||
+        !same_num(full$data$delta,-pp$delta_prevalence)) stop("Paired prevalence differs from 09.")
+    sid <- sort(unique(as.data.table(h$shared_geographic_cells)$h3))
+    if (!setequal(sid,pp[n_shared_0p01>0,h3])) stop("Shared H3 keys differ from 09.")
+    sm <- setNames(lapply(GROUPS,function(g) shared_matrix(h,sid,g)),GROUPS)
+    strict <- pair_set(h,sid,sm,h$shared_environment)
+    before <- pair_set(h,sid,h$incidence_matrices,h$shared_environment)
+    # The matched-before and strict sets use identical H3 and environmental values.
+    overlap_ids <- pp[which(SFT_range_overlap & Depth_range_overlap),h3]
+    overlap <- subset_pair(full,sort(overlap_ids))
+    sets <- list(Geographic=full,Marginal_core_overlap=overlap,Shared_0p01=strict,Shared_H3_before=before)
+    pair_sets[[as.character(res)]] <- sets
+    for (k in THRESHOLDS) {
+      full_ids <- full$data[n_Bivalvia>=k & n_Brachiopoda>=k,h3]
+      strict_ids <- strict$data[n_Bivalvia>=k & n_Brachiopoda>=k,h3]
+      ref <- cvg[Resolution==res & Min_species==k & Group==GROUPS[1]]
+      if (nrow(ref)!=1L || length(full_ids)!=ref$n_paired_H3 ||
+          sum(full_ids %in% sid)!=ref$n_paired_shared_0p01) stop("Paired threshold counts differ from 09.")
+      for (scope in names(sets)) {
+        a <- sets[[scope]]; z <- a$data
+        keep <- if(scope=="Shared_H3_before") strict_ids else z[n_Bivalvia>=k & n_Brachiopoda>=k,h3]
+        a <- subset_pair(a,keep); z <- a$data; n <- nrow(z)
+        av <- function(v) if(n) mean(v) else NA_real_
+        inc <- function(g) if(n) sum(z[[paste0("o_",g)]])/sum(z[[paste0("n_",g)]]) else NA_real_
+        pair_rows[[length(pair_rows)+1L]] <- data.table(Resolution=res,Scope=scope,Min_species=k,n_pairs=n,
+          n_blocks=uniqueN(z$block),n_species_Bivalvia=sum(colSums(a$matrices[[GROUPS[1]]])>0),
+          n_species_Brachiopoda=sum(colSums(a$matrices[[GROUPS[2]]])>0),mean_Bivalvia=av(z$p_Bivalvia),
+          mean_Brachiopoda=av(z$p_Brachiopoda),mean_delta=av(z$delta),mean_abs_delta=av(abs(z$delta)),
+          fraction_Brachiopoda_higher=av(z$delta>0),fraction_equal=av(z$delta==0),
+          incidence_Bivalvia=inc(GROUPS[1]),incidence_Brachiopoda=inc(GROUPS[2]),
+          paired_rho=cor_safe(z$p_Bivalvia,z$p_Brachiopoda),status=if(n>=MIN_PAIRS) "Descriptive" else "Few_pairs")
+        # Direct slope contrasts share the same predictor and H3 rows.
+        # Block and species deletions describe sensitivity, not confidence intervals.
+        do_null <- res==PRIMARY && k==1L && scope %in% c("Geographic","Shared_0p01") && n>=MIN_PAIRS
+        m <- a$matrices; t <- setNames(lapply(GROUPS,function(g) traits_for(m[[g]],g)),GROUPS)
+        if (do_null) {
+          # Independent within-clade trait shuffles test a joint random-label null, not equal slopes.
+          draw <- lapply(GROUPS,function(g) {
+            active <- colSums(m[[g]])>0
+            mm <- m[[g]][,active,drop=FALSE]; tt <- t[[g]][active]
+            tt_draw <- replicate(B,sample(tt,length(tt),replace=FALSE))
+            sweep(mm %*% tt_draw,1,rowSums(mm),"/")
+          }); names(draw) <- GROUPS
+          gap_draw <- draw[[GROUPS[2]]] - draw[[GROUPS[1]]]
+          concordance_draw <- vapply(seq_len(B),function(j) cor_safe(draw[[GROUPS[1]]][,j],draw[[GROUPS[2]]][,j]),numeric(1))
+          tag <- paste(res,scope,k,sep="_")
+          null_draws[[tag]] <- list(concordance=concordance_draw)
+          pair_rows[[length(pair_rows)]][, `:=`(p_joint_random_labels_concordance=p_random(cor_safe(z$p_Bivalvia,z$p_Brachiopoda),concordance_draw),
+            n_valid_concordance_draws=sum(is.finite(concordance_draw)))]
+        }
+        for(v in ENV) {
+          x <- z[[v]]; if(v %in% LOG) x <- log1p(x)
+          ok <- is.finite(x); nx <- sum(ok)
+          s <- if(nx>1L) sd(x[ok]) else NA_real_; mu <- if(nx) mean(x[ok]) else NA_real_
+          xz <- if(is.finite(s) && s>0) (x-mu)/s else rep(NA_real_,n)
+          eligible <- nx>=MIN_PAIRS && is.finite(s) && s>0
+          b <- if(eligible) slope(xz,z$p_Bivalvia) else NA_real_
+          c0 <- if(eligible) slope(xz,z$p_Brachiopoda) else NA_real_
+          delta <- if(eligible) slope(xz,z$delta) else NA_real_
+          if(is.finite(delta) && !same_num(delta,c0-b)) stop("Paired slope contrast failed QC.")
+          bd <- numeric(); sd_full <- numeric(); sd_same <- numeric(); lost <- integer()
+          if(eligible && res==PRIMARY && k==1L && scope %in% c("Geographic","Shared_0p01")) {
+            for(bl in unique(z$block)) {
+              j <- z$block!=bl & ok
+              bd <- c(bd,if(sum(j)>=MIN_PAIRS) slope(xz[j],z$delta[j]) else NA_real_)
+            }
+            for(g in GROUPS) for(j in which(colSums(m[[g]])>0)) {
+              nn <- rowSums(m[[g]])-m[[g]][,j]; valid <- nn>0 & ok
+              newp <- rep(NA_real_,n); newp[nn>0] <- (drop(m[[g]]%*%t[[g]])-m[[g]][,j]*t[[g]][j])[nn>0]/nn[nn>0]
+              newdelta <- if(g==GROUPS[1]) z$p_Brachiopoda-newp else newp-z$p_Bivalvia
+              lost <- c(lost,sum(nn==0))
+              sd_full <- c(sd_full,if(sum(valid)>=MIN_PAIRS) slope(xz[valid],newdelta[valid]) else NA_real_)
+              sd_same <- c(sd_same,if(sum(valid)>=MIN_PAIRS) slope(xz[valid],newdelta[valid])-slope(xz[valid],z$delta[valid]) else NA_real_)
+            }
+          }
+          null <- numeric()
+          if(do_null && eligible) {
+            xx <- xz[ok]-mean(xz[ok]); null <- drop(crossprod(xx,gap_draw[ok,,drop=FALSE]))/sum(xx^2)
+            null_draws[[tag]][[v]] <- null
+          }
+          lb <- limits(bd); ls <- limits(sd_full); lc <- limits(sd_same)
+          contrast_rows[[length(contrast_rows)+1L]] <- data.table(Resolution=res,Scope=scope,Min_species=k,Variable=v,
+            n_pairs=nx,n_blocks=uniqueN(z$block[ok]),predictor_transform=if(v %in% LOG) "log1p" else "identity",predictor_mean=mu,predictor_sd=s,
+            rho_Bivalvia=cor_safe(x,z$p_Bivalvia),rho_Brachiopoda=cor_safe(x,z$p_Brachiopoda),rho_gap=cor_safe(x,z$delta),
+            slope_Bivalvia=b,slope_Brachiopoda=c0,slope_difference=delta,
+            block_delete_min=lb[1],block_delete_max=lb[2],n_valid_block_deletions=sum(is.finite(bd)),
+            species_delete_min=ls[1],species_delete_max=ls[2],n_valid_species_deletions=sum(is.finite(sd_full)),
+            species_delete_change_same_cells_min=lc[1],species_delete_change_same_cells_max=lc[2],max_pairs_lost=if(length(lost)) max(lost) else NA_integer_,
+            p_joint_random_labels=if(length(null)) p_random(delta,null) else NA_real_,n_valid_null_draws=sum(is.finite(null)),
+            status=if(eligible) "Descriptive_contrast" else "Few_pairs_or_constant_predictor")
+        }
+      }
+    }
+  }
+  pair_summary <- rbindlist(pair_rows,fill=TRUE); pair_contrasts <- rbindlist(contrast_rows,fill=TRUE)
+  # Separate a change of spatial domain from a change of environmental summary or species composition.
+  h <- d09$results[[as.character(PRIMARY)]]
+  sets <- pair_sets[[as.character(PRIMARY)]]
+  domain_rows <- list()
+  for (g in GROUPS) {
+    a <- copy(as.data.table(h$assemblages))[Group==g]
+    geographic <- sets$Geographic$data; strict <- sets$Shared_0p01$data
+    before <- sets$Shared_H3_before$data
+    g_all <- a[h3 %in% geographic$h3]
+    g_shared <- a[h3 %in% strict$h3]
+    pooled_shared <- geographic[match(strict$h3,h3)]
+    if (!identical(pooled_shared$h3,strict$h3) || !identical(before$h3,strict$h3) ||
+        !same_num(before[[paste0("p_",g)]],pooled_shared[[paste0("p_",g)]])) stop("Shared domain mismatch.")
+    for (v in c("SFT","Depth")) {
+      pcol <- paste0("p_",g)
+      domains <- list(
+        All_H3_own=list(x=a[[v]],y=a$proportion_ornamented),
+        Geographic_own=list(x=g_all[[v]],y=g_all$proportion_ornamented),
+        Geographic_pooled=list(x=geographic[[v]],y=geographic[[pcol]]),
+        Shared_H3_own=list(x=g_shared[[v]],y=g_shared$proportion_ornamented),
+        Shared_H3_pooled=list(x=pooled_shared[[v]],y=pooled_shared[[pcol]]),
+        Shared_H3_before=list(x=before[[v]],y=before[[pcol]]),
+        Shared_0p01=list(x=strict[[v]],y=strict[[pcol]]))
+      for (sc in names(domains)) {
+        z <- domains[[sc]]; ok <- is.finite(z$x)&is.finite(z$y)
+        domain_rows[[length(domain_rows)+1L]] <- data.table(Group=g,Variable=v,Scope=sc,
+          n_pairs=sum(ok),rho=cor_safe(z$x,z$y))
+      }
+    }
+  }
+  domain_check <- rbindlist(domain_rows)
+  for (g in GROUPS) for (v in c("SFT","Depth")) {
+    z <- domain_check[Group==g & Variable==v]
+    ref <- as.data.table(d09$associations)[Resolution==PRIMARY & Min_species==1L & Response=="proportion_ornamented" & Group==g & Variable==v]
+    if (nrow(ref)!=1L || !same_num(z[Scope=="All_H3_own",rho],ref$spearman_rho)) stop("Full domain correlation differs from 09.")
+    for (sc in c("Geographic","Shared_H3_before","Shared_0p01")) {
+      ref <- pair_contrasts[Resolution==PRIMARY & Min_species==1L & Scope==sc & Variable==v]
+      label <- if(sc=="Geographic") "Geographic_pooled" else sc
+      if (nrow(ref)!=1L || !same_num(z[Scope==label,rho],ref[[paste0("rho_",g)]])) stop("Paired domain correlation differs from 12.")
+    }
+  }
+  # Adjust the eight diagnostic tests together within each primary pairing definition.
+  for(sc in c("Geographic","Shared_0p01")) {
+    ii <- which(pair_contrasts$Resolution==PRIMARY & pair_contrasts$Min_species==1L & pair_contrasts$Scope==sc)
+    jj <- which(pair_summary$Resolution==PRIMARY & pair_summary$Min_species==1L & pair_summary$Scope==sc)
+    adj <- p.adjust(c(pair_contrasts$p_joint_random_labels[ii],pair_summary$p_joint_random_labels_concordance[jj]),method="holm",n=8L)
+    pair_contrasts[ii,p_joint_random_labels_Holm:=head(adj,length(ii))]
+    pair_summary[jj,p_joint_random_labels_concordance_Holm:=tail(adj,1)]
+  }
+  # Align observations from 09–11 and retain the distinct statistical scales.
+  tests <- copy(as.data.table(d10$tests))[Resolution==PRIMARY & Min_species==1L]
+  a09 <- as.data.table(d09$associations)[Resolution==PRIMARY & Min_species==1L & Response=="proportion_ornamented" & Variable %in% ENV]
+  ck <- merge(tests,a09[,.(Group,Variable,spearman_rho)],by=c("Group","Variable"))
+  if(nrow(ck)!=14L || !same_num(ck$rho,ck$spearman_rho)) stop("09/10 primary associations differ.")
+  if(!same_num(deviance(d08$models$Primary),as.data.table(d11$model_comparisons)[Scenario=="Species_primary" & Group=="Pooled" & Model=="Core",deviance])) stop("08/11 core deviance differs.")
+  e_sp <- rbindlist(lapply(GROUPS,function(g) rbindlist(lapply(ENV,function(v) {
+    z <- sp[Group==g]; data.table(Scale="Species",Group=g,Variable=v,n_units=sum(is.finite(z[[v]])),rho=cor_safe(z[[v]],z$Binary_Trait))
+  }))))
+  e_h3 <- tests[,.(Scale="Assemblage",Group,Variable,n_units=n_H3,rho,p_species,p_spatial,p_max_spatial,p_max_spatial_Holm,
+                    p_species_within_family,n_family_draws,family_status,fourth_corner_r,p_FC_max_spatial_Holm)]
+  evidence <- rbindlist(list(e_sp,e_h3),fill=TRUE)
+  # 08 conditional coefficients are not the same statistic as marginal rank correlations.
+  ef <- copy(as.data.table(d08$effects))[Model=="Primary"]
+  ef[,Variable:=fifelse(Predictor=="logDepth","Depth",Predictor)]
+  ef <- ef[Group %in% GROUPS,.(Group,Variable,conditional_logodds=estimate,conditional_lower=lower,conditional_upper=upper,conditional_p=p_value)]
+  ef[,Scale:="Species"]
+  evidence <- merge(evidence,ef,by=c("Scale","Group","Variable"),all.x=TRUE)
+  contributions <- copy(as.data.table(d11$contributions))[Scenario %in% c("Species_primary","H3_4_min1") & Group %in% GROUPS]
+  validation <- copy(as.data.table(d11$predictive_validation))[Scenario %in% c("Species_primary","H3_4_min1") & Group %in% GROUPS]
+  for(comp in c("Marginal","Core_unique","Core_adjusted")) {
+    q <- contributions[Comparison==comp,.(Scale,Group,Variable,fit_fraction=fraction_group_deviance,fit_gain_per_weight=delta_per_weight)]
+    v <- validation[Comparison==comp,.(Scale,Group,Variable,cv_logloss_gain=delta_logloss,cv_Brier_gain=delta_Brier,cv_status=status)]
+    j <- merge(q,v,by=c("Scale","Group","Variable"),all=TRUE)
+    names_j <- setdiff(names(j),c("Scale","Group","Variable")); setnames(j,names_j,paste0(tolower(comp),"_",names_j))
+    evidence <- merge(evidence,j,by=c("Scale","Group","Variable"),all=TRUE)
+  }
+  unit_counts <- as.data.table(d11$model_comparisons)[Scenario %in% c("Species_primary","H3_4_min1") & Group %in% GROUPS & Model=="Group",.(Scale,Group,n_model_units=n_units)]
+  if(anyDuplicated(unit_counts,by=c("Scale","Group"))) stop("Duplicate model unit counts.")
+  evidence <- merge(evidence,unit_counts,by=c("Scale","Group"),all.x=TRUE)
+  evidence[is.na(n_units),n_units:=n_model_units]
+  if(anyNA(evidence$n_model_units) || any(evidence$n_units!=evidence$n_model_units)) stop("Cross-scale model cohort mismatch.")
+  evidence[, n_model_units:=NULL]
+  evidence[, `:=`(interpretation=ifelse(Scale=="Species","Family holdout; one observation per species","Spatial holdout; repeated species possible"))]
+  setorder(evidence,Scale,Group,Variable)
+  # Check the core prediction table against the original comparisons.
+  core_summary <- copy(as.data.table(d11$core_summary))
+  ref <- as.data.table(d11$predictive_validation)[Comparison=="Core_total"]
+  j <- merge(core_summary,ref[,.(Scenario,Group,delta_logloss,delta_Brier)],by=c("Scenario","Group"),suffixes=c("_summary","_cv"))
+  if (nrow(j)!=9L || anyDuplicated(j,by=c("Scenario","Group")) ||
+      !same_num(j$delta_logloss_summary,j$delta_logloss_cv) || !same_num(j$delta_Brier_summary,j$delta_Brier_cv))
+    stop("Core prediction summary differs from 11.")
+  # Retain direct species interaction contrasts and all sensitivity results unchanged.
+  species_interactions <- as.data.table(d08$effects)[Model=="Primary" & Group=="Difference"]
+  if(nrow(species_interactions)!=2L) stop("Missing species interaction contrasts.")
+  # Plot paired proportions without inferring equivalence from correlation.
+  pdat <- rbindlist(lapply(c("Geographic","Shared_0p01"),function(sc) {
+    z <- copy(pair_sets[[as.character(PRIMARY)]][[sc]]$data); z[,Scope:=sc]; z
+  }))
+  pdat[,Scope:=factor(Scope,levels=c("Geographic","Shared_0p01"),labels=c("Same H3","Shared 0.01° cells"))]
+  # Aggregate overlapping coordinates to show how many pairs they represent.
+  pd <- pdat[,.(n_pairs=.N),by=.(Scope,p_Bivalvia,p_Brachiopoda)]
+  theme <- ggplot2::theme_classic(base_size=11)+ggplot2::theme(legend.position="bottom",plot.caption=ggplot2::element_text(hjust=0),plot.tag=ggplot2::element_text(face="bold"))
+  prop_axis <- function(...) ggplot2::scale_x_continuous(breaks=seq(0,1,.25),labels=function(x) paste0(round(100*x),"%"),limits=c(0,1),...)
+  paired_plot <- ggplot2::ggplot(pd,ggplot2::aes(p_Bivalvia,p_Brachiopoda))+
+    ggplot2::geom_abline(slope=1,intercept=0,linetype="dashed",colour="grey55")+
+    ggplot2::geom_point(ggplot2::aes(size=n_pairs),colour="#555555",alpha=.65)+
+    ggplot2::facet_wrap(~Scope)+prop_axis()+ggplot2::scale_y_continuous(breaks=seq(0,1,.25),labels=function(x) paste0(round(100*x),"%"),limits=c(0,1))+
+    ggplot2::coord_fixed()+ggplot2::labs(x="Bivalvia ornamented species",y="Brachiopoda ornamented species",size="Paired H3 cells",
+      caption="H3 resolution 4. Shared-cell assemblages use only records in common 0.01° cells.\nGeographic overlap is not evidence of contemporaneous co-occurrence.")+theme
+  plot_d <- evidence[Variable %in% ENV]; plot_d[,Variable:=factor(Variable,levels=rev(ENV),labels=unname(LABELS[rev(ENV)]))]
+  plot_d[,Scale:=factor(Scale,levels=c("Species","Assemblage"),labels=c("Species","H3 assemblage"))]
+  p1 <- ggplot2::ggplot(plot_d,ggplot2::aes(rho,Variable,colour=Group))+
+    ggplot2::geom_vline(xintercept=0,linetype="dashed",colour="grey65")+
+    ggplot2::geom_point(position=ggplot2::position_dodge(width=.55),size=2.6)+
+    ggplot2::facet_wrap(~Scale,nrow=1)+ggplot2::scale_colour_manual(values=PALETTE)+
+    ggplot2::scale_x_continuous(limits=c(-1,1),breaks=c(-1,-.5,0,.5,1))+
+    ggplot2::labs(x="Marginal Spearman correlation",y=NULL,colour=NULL)+theme
+  cp <- pair_contrasts[Resolution==PRIMARY & Min_species==1L & Scope %in% c("Geographic","Shared_0p01")]
+  cp[,Variable:=factor(Variable,levels=rev(ENV),labels=unname(LABELS[rev(ENV)]))]
+  cp[,Scope:=factor(Scope,levels=c("Geographic","Shared_0p01"),labels=c("Same H3","Shared 0.01° cells"))]
+  p2 <- ggplot2::ggplot(cp,ggplot2::aes(slope_difference,Variable))+
+    ggplot2::geom_vline(xintercept=0,linetype="dashed",colour="grey65")+
+    ggplot2::geom_segment(ggplot2::aes(x=species_delete_min,xend=species_delete_max,yend=Variable),colour="grey65",linewidth=1)+
+    ggplot2::geom_point(colour="#333333",size=2.5)+ggplot2::facet_wrap(~Scope,nrow=1)+
+    ggplot2::labs(x="Paired slope difference (Brachiopoda − Bivalvia)",y=NULL)+theme
+  synthesis_plot <- patchwork::wrap_plots(p1,p2,ncol=1)+patchwork::plot_annotation(tag_levels="a",
+    caption="Top: marginal associations at distinct analytical scales. Bottom: change in proportion per SD of the shared predictor.\nBars show the range after single-species deletions, not confidence intervals. All paired contrasts are descriptive.")
+  bundle <- list(schema_version="12.1",prevalence=prevalence,paired_summary=pair_summary,paired_contrasts=pair_contrasts,
+    pair_sets=pair_sets,paired_null_draws=null_draws,cross_scale_evidence=evidence,species_interactions=species_interactions,
+    occupancy_shift=shift,species_occupancy=occ,occupancy_summary=d09$occupancy_summary,
+    tci_0_1_summary=tci,domain_check=domain_check,core_summary=core_summary,
+    species_sensitivity=d08$sensitivity_summary,species_effects=d08$effects,species_depth_sensitivity=d08$depth_sensitivity$summary,
+    species_family_deletion=d08$family_deletion,
+    assemblage_tests=d10$tests,species_influence=d10$species_influence,spatial_diagnostics=d10$qc,
+    model_comparisons=d11$model_comparisons,contributions=d11$contributions,predictive_validation=d11$predictive_validation,cv_fold_qc=d11$fold_qc,
+    morphotype_composition=d09$morphotype_composition,region_summary=d09$region_summary,
+    settings=list(primary_resolution=PRIMARY,resolutions=RES,richness_thresholds=THRESHOLDS,depth_limit_m=d09$primary_depth_limit_m,
+      min_pairs_for_slopes=MIN_PAIRS,block_km=BLOCK_KM,block_crs=6933,n_permutations=B,seed=SEED,
+      contrast_direction="Brachiopoda minus Bivalvia",pair_environment="Union of occupied cells for geographic pairs; shared cells for strict and matched-before pairs",
+      matched_before="Full assemblages on the same H3 and shared environmental summaries as strict pairs; threshold based on strict richness",
+      slope="Unadjusted linear slope in proportions per within-subset predictor SD; log1p for depth, chlorophyll and coast; fixed x and scaling for deletions",
+      null="Independent within-clade random labeling among represented species, fixed incidence; diagnostic joint null, not equality of slopes or spatial correction",
+      deletion="Leave one species or one spatial block out; fixed environmental summaries; descriptive ranges, not confidence intervals",
+      caveat="Not standardized field assemblages. No independent-H3 significance tests, equivalence claims or direct comparison of unlike effect sizes."),
+    input_md5=hashes,source_md5=d09$source_md5,package_versions=setNames(vapply(packages,function(p)as.character(packageVersion(p)),character(1)),packages),session_info=sessionInfo())
+  for(f in paths) dir.create(dirname(f),recursive=TRUE,showWarnings=FALSE)
+  stage <- tempfile("12_stage_",tmpdir="outputs"); dir.create(stage); on.exit(unlink(stage,recursive=TRUE),add=TRUE)
+  tmp <- setNames(file.path(stage,basename(paths)),names(paths))
+  saveRDS(bundle,tmp[["bundle"]]); fwrite(prevalence,tmp[["prevalence"]],na=""); fwrite(pair_summary,tmp[["paired"]],na="")
+  fwrite(pair_contrasts,tmp[["contrasts"]],na=""); fwrite(evidence,tmp[["evidence"]],na="")
+  ggplot2::ggsave(tmp[["paired_figure"]],paired_plot,width=9,height=5,dpi=350,bg="white")
+  ggplot2::ggsave(tmp[["synthesis_figure"]],synthesis_plot,width=11,height=9,dpi=350,bg="white")
+  if(any(!file.exists(tmp)) || any(file.info(tmp)$size<=0) || !identical(tools::md5sum(inputs),hashes)) stop("Output staging failed or inputs changed.")
+  if(!all(file.copy(tmp,paths,overwrite=TRUE)) || !identical(unname(tools::md5sum(tmp)),unname(tools::md5sum(paths)))) stop("Output replacement failed; rerun 12.")
+  message("12 | Primary paired summaries:"); print(pair_summary[Resolution==PRIMARY & Min_species %in% c(1L,3L),.(Scope,Min_species,n_pairs,n_blocks,mean_Bivalvia,mean_Brachiopoda,mean_delta,paired_rho)],nrows=Inf)
+  message("12 | Primary paired slopes:"); print(pair_contrasts[Resolution==PRIMARY & Min_species==1L & Scope %in% c("Geographic","Shared_0p01") & Variable %in% c("SFT","Depth"),.(Scope,Variable,n_pairs,slope_Bivalvia,slope_Brachiopoda,slope_difference,species_delete_min,species_delete_max,p_joint_random_labels_Holm)],nrows=Inf)
+  message("12 | Occupancy decomposition:"); print(shift,nrows=Inf)
+  message("12 | TCI 0-1 sensitivity:"); print(tci,nrows=Inf)
+  message("12 | Core associations by spatial domain:"); print(domain_check,nrows=Inf)
+  message("12 | Species interaction contrasts:"); print(species_interactions)
+  # Show selected effect estimates, not just interaction p-values.
+  selected_models <- c("Primary","Species_verified","TCI_0_1","Min_cells_3",
+    "Native_pixels_min3","Native_pixel_medians","Bias_reduced","Depth_500m","Depth_1500m")
+  selected_effects <- as.data.table(d08$effects)[Model %in% selected_models &
+    Predictor %in% c("SFT","logDepth") & Group %in% GROUPS]
+  message("12 | Selected species sensitivity slopes (log odds):")
+  print(dcast(selected_effects,Model~Predictor+Group,value.var="estimate"),nrows=Inf)
+  message("12 | Cross-scale evidence:"); print(evidence[Variable %in% c("SFT","Depth"),.(Scale,Group,Variable,rho,p_max_spatial_Holm,marginal_cv_logloss_gain)],nrows=Inf)
+  message("12 | Core prediction gains:"); print(core_summary[,.(Scenario,Group,n_units,delta_logloss,delta_Brier)],nrows=Inf)
+  message("12 | Outputs:"); print(unname(paths)); message("12 | Completed. Review paired support and evidence before final manuscript figures.")
+  invisible(bundle)
+}
+
+main()
