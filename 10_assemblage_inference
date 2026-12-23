@@ -1,0 +1,491 @@
+# 10 | Trait-environment tests and spatial diagnostics
+# Run after 08 and 09. Use recorded incidence, not independent H3 observations.
+
+main <- function() {
+  file09 <- "outputs/09_descriptive_ornamentation.rds"
+  file08 <- "outputs/08_species_environment_models.rds"
+  paths <- c(bundle = "outputs/10_spatial_residual_diagnostics.rds",
+    spatial = "outputs/tables/10_spatial_residual_qc.csv",
+    tests = "outputs/tables/10_assemblage_association_tests.csv",
+    influence = "outputs/tables/10_species_influence.csv",
+    residual = "outputs/figures/10_residual_moran_scatter.png",
+    effects = "outputs/figures/10_assemblage_association_tests.png")
+  GROUPS <- c("Bivalvia", "Brachiopoda")
+  ENV <- c("SFT", "SST", "Depth", "Salinity", "Chlorophyll", "Distance_to_coast_km", "Latitude")
+  LOG <- c("Depth", "Chlorophyll", "Distance_to_coast_km")
+  RES <- c(3L, 4L, 5L)
+  THRESHOLDS <- c(1L, 2L, 3L, 5L, 10L)
+  PRIMARY_RES <- 4L
+  B <- 1999L
+  SEED <- 20261027L
+  K <- 4L
+  MAX_KM <- 500
+  MIN_H3 <- 10L
+  MIN_SPECIES <- 8L
+  MIN_STATE <- 2L
+  MIN_FAMILY_ASSIGNMENTS <- 20
+  PALETTE <- c(Bivalvia = "#237A4B", Brachiopoda = "#8753A1")
+  packages <- c("data.table", "ggplot2", "h3jsr", "sf")
+  missing <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
+  if (length(missing)) stop("Missing packages: ", paste(missing, collapse = ", "))
+  suppressPackageStartupMessages(library(data.table))
+  if (!all(file.exists(c(file08, file09)))) stop("Run 08 and 09 first.")
+  model_hashes <- tools::md5sum(c(file08, file09))
+  d09 <- readRDS(file09); d08 <- readRDS(file08)
+  inputs <- unique(c(file08, file09, names(d09$input_md5), names(d08$input_md5)))
+  if (!all(file.exists(inputs))) stop("Missing upstream files: ", paste(inputs[!file.exists(inputs)], collapse = ", "))
+  hashes <- tools::md5sum(inputs)
+  if (!identical(hashes[names(model_hashes)], model_hashes) ||
+      !identical(hashes[names(d08$input_md5)], d08$input_md5) ||
+      !identical(hashes[names(d09$input_md5)], d09$input_md5) ||
+      !identical(d09$source_md5, d08$source_md5) || !identical(d09$schema_version, "09.1")) stop("Stale or incompatible 09 bundle. Rerun 09.")
+  if (!isTRUE(d09$primary_resolution == PRIMARY_RES) || !setequal(d09$resolutions, RES) ||
+      !setequal(d09$richness_thresholds, THRESHOLDS) || !isTRUE(d09$primary_depth_limit_m == 1000) ||
+      !identical(d09$environmental_filter$require_SST, FALSE)) stop("Unexpected analysis settings in 09.")
+  keys <- c("Group", "Accepted_name", "Region", "lon_cell", "lat_cell")
+  a <- copy(as.data.table(d09$primary_valid_cells)); b <- copy(as.data.table(d08$primary_valid_cells))
+  a[, Group := as.character(Group)]; b[, Group := as.character(Group)]
+  if (anyDuplicated(a, by = keys) || anyDuplicated(b, by = keys) || !fsetequal(a[, ..keys], b[, ..keys])) stop("08/09 primary cell mismatch.")
+  traits <- copy(as.data.table(d09$species_traits)); species <- copy(as.data.table(d08$species_environment))
+  traits[, Group := as.character(Group)]; species[, Group := as.character(Group)]
+  tk <- c("Group", "Accepted_name", "Binary_Trait", "Family", "TCI_score")
+  if (anyDuplicated(traits, by = tk[1:2]) || !fsetequal(traits[, ..tk], species[, ..tk]) ||
+      anyNA(traits$Binary_Trait) || any(!traits$Binary_Trait %in% 0:1)) stop("08/09 trait mismatch.")
+  fit <- d08$models$Primary
+  train <- stats::model.frame(fit)
+  if (nrow(train) != nrow(species) || any(as.character(train$Group) != species$Group) ||
+      any(train$Binary_Trait != species$Binary_Trait) ||
+      !isTRUE(all.equal(as.numeric(train$SFT_z), species$SFT_z)) ||
+      !isTRUE(all.equal(as.numeric(train$logDepth_z), species$logDepth_z))) stop("08 model rows do not match species.")
+  species[, residual := as.numeric(stats::residuals(fit, type = "deviance"))]
+  set.seed(SEED, kind = "Mersenne-Twister", normal.kind = "Inversion", sample.kind = "Rejection")
+
+  unit <- function(x) {
+    z <- x - mean(x); den <- sqrt(sum(z^2))
+    if (!is.finite(den) || den <= 0) return(rep(NA_real_, length(x)))
+    z / den
+  }
+  rank_unit <- function(x) unit(rank(x, ties.method = "average"))
+  rho <- function(x, y) if (length(x) >= 3L && all(is.finite(x)) && all(is.finite(y))) sum(rank_unit(x) * rank_unit(y)) else NA_real_
+  p_abs <- function(obs, draws) {
+    if (!is.finite(obs) || length(draws) != B || any(!is.finite(draws))) return(NA_real_)
+    (1 + sum(abs(draws) >= abs(obs) - 1e-12)) / (B + 1)
+  }
+  p_upper <- function(obs, draws) {
+    if (!is.finite(obs) || length(draws) != B || any(!is.finite(draws))) return(NA_real_)
+    (1 + sum(draws >= obs - 1e-12)) / (B + 1)
+  }
+  envelope <- function(x) if (length(x) && all(is.finite(x))) unname(quantile(x, c(.025, .975))) else c(NA_real_, NA_real_)
+  pmax_valid <- function(a, b) if (is.finite(a) && is.finite(b)) max(a, b) else NA_real_
+  permute_traits <- function(t, family = NULL) {
+    if (is.null(family)) return(replicate(B, sample(t, length(t), replace = FALSE)))
+    ix <- split(seq_along(t), family)
+    replicate(B, {
+      out <- t
+      for (i in ix) out[i] <- t[i[sample.int(length(i))]]
+      out
+    })
+  }
+  # Enumerate distinct binary assignments when the family null is small.
+  exact_family_traits <- function(t, ix) {
+    mixed <- Filter(function(i) length(unique(t[i])) > 1L, ix)
+    choices <- lapply(mixed, function(i) {
+      a <- combn(length(i), sum(t[i]))
+      m <- matrix(0L, length(i), ncol(a))
+      m[cbind(as.vector(a), rep(seq_len(ncol(a)), each = nrow(a)))] <- 1L
+      m
+    })
+    if (!length(choices)) return(matrix(t, ncol = 1L))
+    combos <- do.call(expand.grid, c(unname(lapply(choices, function(x) seq_len(ncol(x)))),
+                                      KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE))
+    z <- matrix(t, nrow = length(t), ncol = nrow(combos))
+    for (i in seq_along(mixed)) z[mixed[[i]], ] <- choices[[i]][, combos[[i]], drop = FALSE]
+    z
+  }
+  exact_p <- function(obs, draws) {
+    if (!is.finite(obs) || !length(draws) || any(!is.finite(draws))) return(NA_real_)
+    mean(abs(draws) >= abs(obs) - 1e-12)
+  }
+  # Fourth-corner Pearson r: each recorded species-H3 incidence has equal weight.
+  fc_trait_draws <- function(x, m, T) {
+    w <- rowSums(m); v <- colSums(m); total <- sum(w)
+    xc <- x - sum(w*x)/total
+    sx <- sqrt(sum(w*xc^2)/total)
+    pt <- drop(crossprod(v, T))/total
+    den <- sx * sqrt(pmax(0, pt*(1-pt)))
+    num <- drop(crossprod(drop(crossprod(m, xc)), T))/total
+    ifelse(den > 0, num/den, NA_real_)
+  }
+  fc_site_draws <- function(X, m, t) {
+    w <- rowSums(m); y <- drop(m %*% t); total <- sum(w)
+    pt <- sum(y)/total
+    mu <- drop(crossprod(w, X))/total
+    xc <- sweep(X, 2L, mu, "-")
+    sx <- sqrt(drop(crossprod(w, xc^2))/total)
+    den <- sx * sqrt(pt*(1-pt))
+    num <- drop(crossprod(y, xc))/total
+    ifelse(den > 0, num/den, NA_real_)
+  }
+  # Great-circle distances between actual H3 centres, not occupied-point medians.
+  distances <- function(ids) {
+    xy <- sf::st_coordinates(h3jsr::cell_to_point(ids, simple = TRUE))[, 1:2, drop = FALSE]
+    if (nrow(xy) != length(ids) || any(!is.finite(xy))) stop("Invalid H3 centres.")
+    lon <- xy[,1]*pi/180; lat <- xy[,2]*pi/180
+    xyz <- cbind(cos(lat)*cos(lon), cos(lat)*sin(lon), sin(lat))
+    z <- tcrossprod(xyz)
+    z[z > 1] <- 1; z[z < -1] <- -1
+    dm <- 6371.0088*acos(z); diag(dm) <- Inf
+    list(dm = dm, xy = xy)
+  }
+  # Symmetric binary kNN graph; omit edges beyond the distance cap.
+  graph <- function(dm, k) {
+    n <- nrow(dm); k <- min(k, n-1L)
+    W <- matrix(0, n, n)
+    for (i in seq_len(n)) {
+      j <- head(order(dm[i,], method = "radix"), k)
+      j <- j[dm[i,j] <= MAX_KM]
+      W[i,j] <- 1
+    }
+    W <- pmax(W, t(W)); diag(W) <- 0
+    edge <- dm[upper.tri(W) & W > 0]
+    comp <- integer(n); nc <- 0L
+    for (i in seq_len(n)) if (!comp[i]) {
+      nc <- nc+1L; todo <- i; comp[i] <- nc
+      while (length(todo)) {
+        j <- todo[1L]; todo <- todo[-1L]
+        fresh <- which(W[j,] > 0 & comp == 0L)
+        comp[fresh] <- nc; todo <- c(todo, fresh)
+      }
+    }
+    list(W = W, degree = rowSums(W), components = comp, n_components = nc,
+      n_edges = length(edge), median_km = if(length(edge)) median(edge) else NA_real_,
+      max_km = if(length(edge)) max(edge) else NA_real_)
+  }
+  moran <- function(z, W) {
+    z <- unit(z)
+    if (anyNA(z) || sum(W) == 0) return(NA_real_)
+    length(z)/sum(W)*sum(z*drop(W %*% z))
+  }
+  moran_draws <- function(Z, W) {
+    Z <- sweep(Z, 2L, colMeans(Z), "-"); den <- colSums(Z^2)
+    edges <- which(upper.tri(W) & W > 0, arr.ind = TRUE)
+    if (!nrow(edges)) return(rep(NA_real_, ncol(Z)))
+    num <- numeric(ncol(Z))
+    for (start in seq.int(1L,ncol(Z),by=128L)) {
+      j <- start:min(start+127L,ncol(Z))
+      num[j] <- 2*colSums(Z[edges[,1],j,drop=FALSE]*Z[edges[,2],j,drop=FALSE])
+    }
+    ifelse(den > 0, nrow(Z)/sum(W)*num/den, NA_real_)
+  }
+  # Singleton Moran spectral randomization on centred scores.
+  # Householder rotation removes the constant axis before diagonalisation.
+  spectral_basis <- function(W) {
+    n <- nrow(W); v <- c(1, rep(0, n-1L)) - rep(1/sqrt(n), n)
+    v <- v/sqrt(sum(v^2)); wv <- drop(W %*% v)
+    A <- W - 2*tcrossprod(v, wv) - 2*tcrossprod(wv, v) + 4*sum(v*wv)*tcrossprod(v)
+    A <- A[-1L,-1L,drop=FALSE]
+    e <- eigen((A+t(A))/2, symmetric = TRUE)
+    list(v = v, U = e$vectors, lambda = e$values)
+  }
+  project <- function(x, e) drop(crossprod(e$U, (x-2*e$v*sum(e$v*x))[-1L]))
+  spectral_draws <- function(x, y, e, signs, W) {
+    ax <- project(x, e); ay <- project(y, e)
+    if (abs(sum(ax^2)-1) > 1e-7 || abs(sum(ay^2)-1) > 1e-7 ||
+        abs(sum(ax*ay)-sum(x*y)) > 1e-7 ||
+        abs(length(x)/sum(W)*sum(e$lambda*ax^2)-moran(x,W)) > 1e-7) stop("Spectral projection failed QC.")
+    # Sign flips preserve variance and Moran's I. Do not re-rank surrogates.
+    drop(crossprod(ax*ay, signs))
+  }
+  spectral_fc_draws <- function(x, m, t, e, signs, W) {
+    z <- unit(x); a <- project(z,e)
+    if (abs(sum(a^2)-1)>1e-7 || abs(length(x)/sum(W)*sum(e$lambda*a^2)-moran(z,W))>1e-7) stop("Fourth-corner spectral projection failed QC.")
+    out <- numeric(ncol(signs))
+    # Reconstruct environmental surrogates in batches to limit memory use.
+    for (start in seq.int(1L,ncol(signs),by=128L)) {
+      j <- start:min(start+127L,ncol(signs))
+      rotated <- rbind(0,e$U %*% (a*signs[,j,drop=FALSE]))
+      X <- rotated - 2*tcrossprod(e$v,drop(crossprod(e$v,rotated)))
+      out[j] <- fc_site_draws(X,m,t)
+    }
+    out
+  }
+  # Small deterministic checks of the statistics and spectral transform.
+  m0 <- matrix(c(1,1,0, 0,1,1), 3, 2); t0 <- c(0,1); x0 <- c(1,3,5)
+  i0 <- which(m0 == 1, arr.ind = TRUE)
+  stopifnot(isTRUE(all.equal(fc_trait_draws(x0,m0,matrix(t0,ncol=1)), cor(x0[i0[,1]],t0[i0[,2]]))),
+            isTRUE(all.equal(fc_site_draws(matrix(x0,ncol=1),m0,t0), cor(x0[i0[,1]],t0[i0[,2]]))))
+  f0 <- exact_family_traits(c(0L, 1L, 0L, 1L, 1L), list(1:2, 3:5))
+  stopifnot(ncol(f0) == 6L, nrow(unique(t(f0))) == 6L,
+            all(colSums(f0[1:2, , drop = FALSE]) == 1L),
+            all(colSums(f0[3:5, , drop = FALSE]) == 2L),
+            exact_p(1, c(-1, 0, 1)) == 2/3)
+  W0 <- matrix(c(0,1,0,1,0,1,0,1,0),3,3); E0 <- spectral_basis(W0)
+  stopifnot(isTRUE(all.equal(spectral_draws(rank_unit(x0),rank_unit(c(0,.5,1)),E0,matrix(1,2,1),W0),1)),
+            isTRUE(all.equal(spectral_fc_draws(x0,m0,t0,E0,matrix(1,2,1),W0),fc_trait_draws(x0,m0,matrix(t0,ncol=1)))))
+
+  test_rows <- list(); spatial_rows <- list(); influence_rows <- list(); region_rows <- list()
+  draws <- list(); graph_store <- list(); residual_points <- list(); occupancy_rows <- list()
+  add_test <- function(z) test_rows[[length(test_rows)+1L]] <<- z
+  add_spatial <- function(z) spatial_rows[[length(spatial_rows)+1L]] <<- z
+  for (res in RES) for (clade in GROUPS) {
+    message("10 | H3 resolution ", res, " / ", clade)
+    r <- d09$results[[as.character(res)]]
+    full <- r$incidence_matrices[[clade]]
+    st <- copy(as.data.table(r$assemblages))[Group == clade]
+    if (!is.matrix(full) || anyNA(full) || any(!full %in% 0:1) ||
+        anyDuplicated(rownames(full)) || anyDuplicated(colnames(full)) ||
+        !setequal(rownames(full), st$h3)) stop("Invalid incidence matrix.")
+    st <- st[match(rownames(full), h3)]
+    tr <- traits[Group == clade][match(colnames(full), Accepted_name)]
+    if (anyNA(tr$Accepted_name) || !identical(tr$Accepted_name,colnames(full)) ||
+        any(rowSums(full) != st$n_species) || any(drop(full %*% tr$Binary_Trait) != st$n_ornamented)) stop("Incidence QC failed.")
+    ds <- distances(rownames(full)); full_t <- tr$Binary_Trait
+    # Influence: delete one species without changing the environment summaries.
+    for (j in seq_len(ncol(full))) {
+      keep <- rowSums(full)-full[,j] > 0
+      present <- full[,j] == 1
+      ynew <- (st$n_ornamented[keep]-full[keep,j]*full_t[j])/(st$n_species[keep]-full[keep,j])
+      change <- abs(ynew-st$proportion_ornamented[keep])
+      occupancy_rows[[length(occupancy_rows)+1L]] <- data.table(Resolution=res, Group=clade, Accepted_name=tr$Accepted_name[j],
+        Binary_Trait=full_t[j], n_H3_occupied=sum(present), occupancy_fraction=mean(present), n_H3_lost=sum(!keep),
+        mean_abs_change_affected=if(any(present[keep])) mean(change[present[keep]]) else NA_real_)
+      for (v in ENV) {
+        x <- st[[v]]; ok <- keep & is.finite(x)
+        original <- rho(x[is.finite(x)],st$proportion_ornamented[is.finite(x)])
+        after <- rho(x[ok], ynew[is.finite(x[keep])])
+        before_matched <- rho(x[ok],st$proportion_ornamented[ok])
+        influence_rows[[length(influence_rows)+1L]] <- data.table(Resolution=res, Group=clade,
+          Accepted_name=tr$Accepted_name[j], Variable=v, n_H3_lost=sum(!keep), n_H3_retained=sum(ok),
+          rho_full=original, rho_before_same_cells=before_matched, rho_after=after,
+          delta_rho=after-original, delta_rho_same_cells=after-before_matched)
+      }
+    }
+    # Joint deletion of the three most widespread species; ties use species names.
+    top <- head(order(-colSums(full),colnames(full)),3L)
+    remaining <- full[,-top,drop=FALSE]
+    keep <- rowSums(remaining)>0
+    ynew <- drop(remaining[keep,,drop=FALSE] %*% full_t[-top])/rowSums(remaining[keep,,drop=FALSE])
+    for (v in ENV) {
+      x <- st[[v]]; ok <- keep & is.finite(x)
+      original <- rho(x[is.finite(x)],st$proportion_ornamented[is.finite(x)])
+      after <- rho(x[ok],ynew[is.finite(x[keep])])
+      before_matched <- rho(x[ok],st$proportion_ornamented[ok])
+      influence_rows[[length(influence_rows)+1L]] <- data.table(Resolution=res, Group=clade,
+        Accepted_name=paste(colnames(full)[top],collapse="; "),Variable=v,n_H3_lost=sum(!keep),n_H3_retained=sum(ok),
+        rho_full=original,rho_before_same_cells=before_matched,rho_after=after,
+        delta_rho=after-original,delta_rho_same_cells=after-before_matched)
+    }
+    # Within-region descriptive slopes use the saved regional strata.
+    rg <- as.data.table(r$regional_assemblages)[Group == clade]
+    for (rr in sort(unique(rg$Region))) for (v in ENV) {
+      zz <- rg[Region == rr]; ok <- is.finite(zz[[v]])
+      region_rows[[length(region_rows)+1L]] <- data.table(Resolution=res, Group=clade, Region=rr, Variable=v,
+        n_H3=sum(ok), rho=rho(zz[[v]][ok],zz$proportion_ornamented[ok]))
+    }
+    for (threshold in THRESHOLDS) {
+      take <- which(st$n_species >= threshold)
+      d <- st[take]; m <- full[take,,drop=FALSE]
+      keep_sp <- colSums(m)>0; m <- m[,keep_sp,drop=FALSE]; tt <- tr[keep_sp]; t <- tt$Binary_Trait
+      n <- nrow(m); ns <- ncol(m); n1 <- sum(t); n0 <- ns-n1
+      label <- paste(res,clade,threshold,sep="_")
+      testable <- n >= MIN_H3 && ns >= MIN_SPECIES && min(n0,n1) >= MIN_STATE
+      # Current data have complete H3 environmental summaries; stop on a changed schema.
+      if (n && any(!is.finite(as.matrix(d[, ..ENV])))) stop("Incomplete H3 environment; define a common test cohort before rerunning 10.")
+      if (!testable) {
+        for (v in ENV) add_test(data.table(Resolution=res, Group=clade, Min_species=threshold, Variable=v,
+          n_H3=n, n_species=ns, n_ornamented=n1, rho=if(n>=3) rho(d[[v]],d$proportion_ornamented) else NA_real_, status="Insufficient_coverage"))
+        next
+      }
+      w <- rowSums(m); y <- drop(m %*% t)/w
+      T <- permute_traits(t); Y <- sweep(m %*% T,1L,w,"/")
+      # With zero variance the correlation statistic is undefined; keep the failed test visible.
+      yr <- rank_unit(y)
+      Yrank <- apply(Y,2L,rank_unit)
+      family <- as.character(tt$Family)
+      unknown <- is.na(family) | !nzchar(trimws(family))
+      family[unknown] <- paste0("unknown_",which(unknown))
+      ix <- split(seq_along(t),family)
+      log_assign <- sum(vapply(ix,function(i) lchoose(length(i),sum(t[i])),numeric(1)))
+      n_mixed <- sum(vapply(ix,function(i) length(unique(t[i]))>1L,logical(1)))
+      family_ok <- log_assign >= log(MIN_FAMILY_ASSIGNMENTS)
+      # Keep the original RNG sequence for the main tests.
+      TF <- if(family_ok) permute_traits(t,family) else NULL
+      family_exact <- family_ok && log_assign <= log(B + 1L) + 1e-10
+      if (family_exact) {
+        TF <- exact_family_traits(t, ix)
+        stopifnot(ncol(TF) == round(exp(log_assign)), nrow(unique(base::t(TF))) == ncol(TF))
+        for (i in ix) stopifnot(all(colSums(TF[i, , drop = FALSE]) == sum(t[i])))
+      }
+      YF <- if(family_ok) apply(sweep(m %*% TF,1L,w,"/"),2L,rank_unit) else NULL
+      # Spatial tests at the primary resolution for all thresholds; scale checks at >=1.
+      spatial_requested <- res == PRIMARY_RES || threshold == 1L
+      g <- if(spatial_requested) graph(ds$dm[take,take,drop=FALSE],K) else NULL
+      basis <- NULL; signs <- NULL
+      if (!is.null(g) && g$n_edges > 0) {
+        message("10 | Spatial null: ",label," (",n," H3)")
+        basis <- spectral_basis(g$W); signs <- matrix(sample(c(-1,1),(n-1L)*B,replace=TRUE),n-1L,B)
+        graph_store[[label]] <- list(ids=rownames(m), degree=g$degree, components=g$components,
+          edges=which(upper.tri(g$W)&g$W>0,arr.ind=TRUE), xy=ds$xy[take,,drop=FALSE], k=K, max_km=MAX_KM)
+        mo <- moran(y,g$W); mn <- moran_draws(Y,g$W)
+        add_spatial(data.table(Resolution=res,Group=clade,Min_species=threshold,Measure="Ornamented_proportion",K=K,
+          n_hexagons=nrow(full),n_hexagons_tested=n,n_species=ns,Moran_I=mo,null_mean=mean(mn),p_positive=p_upper(mo,mn),
+          n_edges=g$n_edges,n_isolated=sum(g$degree==0),n_components=g$n_components,median_neighbour_km=g$median_km,max_neighbour_km=g$max_km,status=if(is.finite(mo)) "Computed" else "Constant_response"))
+        draws[[paste0(label,"_Moran")]] <- mn
+        # Retain the original species residual diagnostic, conditional on the fitted 08 model.
+        if (res==PRIMARY_RES && threshold %in% c(1L,3L,5L)) {
+          sr <- species[Group==clade][match(colnames(m),Accepted_name)]$residual
+          if(any(!is.finite(sr))) stop("Missing species residuals.")
+          ry <- drop(m %*% sr)/w
+          R <- replicate(B,sample(sr,length(sr),replace=FALSE))
+          rmor <- moran(ry,g$W); rd <- moran_draws(sweep(m %*% R,1L,w,"/"),g$W)
+          add_spatial(data.table(Resolution=res,Group=clade,Min_species=threshold,Measure="08_deviance_residual",K=K,
+            n_hexagons=nrow(full),n_hexagons_tested=n,n_species=ns,Moran_I=rmor,null_mean=mean(rd),p_positive=p_upper(rmor,rd),
+            n_edges=g$n_edges,n_isolated=sum(g$degree==0),n_components=g$n_components,median_neighbour_km=g$median_km,max_neighbour_km=g$max_km,status=if(is.finite(rmor)) "Computed" else "Constant_response"))
+          draws[[paste0(label,"_residual_Moran")]] <- rd
+          if(threshold==3L) {
+            z <- ry-mean(ry); lag <- drop(g$W %*% z)/ifelse(g$degree>0,g$degree,NA_real_)
+            residual_points[[clade]] <- data.table(Group=clade,h3=rownames(m),n_species=w,residual=z,lagged_residual=lag)
+          }
+        }
+      }
+      # Species-level null for the overall spatial prevalence shift.
+      if (threshold==1L) {
+        for (weight in c("Equal_H3","Incidence")) {
+          observed <- if(weight=="Equal_H3") mean(y) else sum(w*y)/sum(w)
+          sim <- if(weight=="Equal_H3") colMeans(Y) else drop(crossprod(w,Y))/sum(w)
+          ref <- mean(t); ci <- envelope(sim)
+          draws[[paste0(label,"_prevalence_",weight)]] <- list(observed=observed, species_prevalence=ref, null=sim,
+            p=p_abs(observed-ref,sim-ref), null_lower=ci[1],null_upper=ci[2])
+        }
+      }
+      # Use identical site permutations for all environmental variables in this cohort.
+      P <- replicate(B,sample.int(n))
+      # Alternative graph checks the primary spatial null against a second neighbourhood.
+      g8 <- NULL; e8 <- NULL; signs8 <- NULL
+      if(res==PRIMARY_RES && threshold==1L) {
+        g8 <- graph(ds$dm[take,take,drop=FALSE],8L)
+        if(g8$n_edges>0) {
+          e8 <- spectral_basis(g8$W); signs8 <- matrix(sample(c(-1,1),(n-1L)*B,replace=TRUE),n-1L,B)
+          graph_store[[paste0(label,"_k8")]] <- list(ids=rownames(m),degree=g8$degree,components=g8$components,
+            edges=which(upper.tri(g8$W)&g8$W>0,arr.ind=TRUE),xy=ds$xy[take,,drop=FALSE],k=8L,max_km=MAX_KM)
+        }
+      }
+      for (v in ENV) {
+        x <- d[[v]]; xr <- rank_unit(x)
+        observed <- sum(xr*yr)
+        # Equal-H3 association uses Spearman r for observed and trait-randomized values.
+        sp_null <- drop(crossprod(xr,Yrank)); ps <- p_abs(observed,sp_null)
+        fam_null <- if(family_ok) drop(crossprod(xr,YF)) else numeric()
+        pf <- if (family_exact) exact_p(observed, fam_null) else p_abs(observed,fam_null)
+        site_null <- drop(crossprod(yr,matrix(xr[P],n,B)))
+        psite <- p_abs(observed,site_null)
+        spatial_null <- if(!is.null(basis) && all(is.finite(c(xr,yr)))) spectral_draws(xr,yr,basis,signs,g$W) else numeric()
+        pm <- p_abs(observed,spatial_null)
+        spatial8 <- if(!is.null(e8) && all(is.finite(c(xr,yr)))) spectral_draws(xr,yr,e8,signs8,g8$W) else numeric()
+        pm8 <- p_abs(observed,spatial8)
+        # Classical fourth-corner correlation uses incidence weights and transformed predictors.
+        xf <- if(v %in% LOG) log1p(x) else x
+        fc <- fc_trait_draws(xf,m,matrix(t,ncol=1L))
+        fs <- fc_trait_draws(xf,m,T)
+        fl <- fc_site_draws(matrix(xf[P],n,B),m,t)
+        fsp <- p_abs(fc,fs); fsite <- p_abs(fc,fl)
+        fms <- if(res==PRIMARY_RES && threshold==1L && !is.null(basis) && all(is.finite(unit(xf)))) spectral_fc_draws(xf,m,t,basis,signs,g$W) else numeric()
+        fspatial <- p_abs(fc,fms)
+        se <- envelope(sp_null); me <- envelope(spatial_null)
+        status <- if(!is.finite(observed)) "Constant_variable" else if(!is.finite(ps)) "Undefined_species_null" else if(!spatial_requested) "Species_and_unrestricted_site_only" else if(!is.finite(pm)) "Spatial_null_unavailable" else "Computed"
+        add_test(data.table(Resolution=res,Group=clade,Min_species=threshold,Variable=v,n_H3=n,n_species=ns,n_ornamented=n1,
+          rho=observed,p_species=ps,p_site_unrestricted=psite,p_max_unrestricted=pmax_valid(ps,psite),
+          p_spatial=pm,p_max_spatial=pmax_valid(ps,pm),p_spatial_k8=pm8,p_max_spatial_k8=pmax_valid(ps,pm8),
+          species_null_lower=se[1],species_null_upper=se[2],spatial_null_lower=me[1],spatial_null_upper=me[2],
+          p_species_within_family=pf,p_max_spatial_family=pmax_valid(pf,pm),n_mixed_families=n_mixed,
+          log_family_assignments=log_assign,
+           n_family_draws=if(family_ok) ncol(TF) else 0L,
+           family_status=if(family_exact) "Exact_if_defined" else if(family_ok) "Monte_Carlo_if_defined" else "Too_few_assignments",
+          fourth_corner_r=fc,p_FC_species=fsp,p_FC_site_unrestricted=fsite,p_FC_max_unrestricted=pmax_valid(fsp,fsite),
+          p_FC_spatial=fspatial,p_FC_max_spatial=pmax_valid(fsp,fspatial),
+          Moran_I_environment=if(!is.null(g)) moran(xr,g$W) else NA_real_,
+          n_isolated=if(!is.null(g)) sum(g$degree==0) else NA_integer_,status=status))
+        draws[[paste(label,v,sep="_")]] <- list(species=sp_null,site=site_null,spatial=spatial_null,spatial_k8=spatial8,
+          within_family=fam_null,FC_species=fs,FC_site=fl,FC_spatial=fms)
+      }
+    }
+  }
+  tests <- rbindlist(test_rows,fill=TRUE)
+  spatial <- rbindlist(spatial_rows,fill=TRUE)
+  influence <- rbindlist(influence_rows)
+  influence[, deletion := ifelse(grepl("; ",Accepted_name,fixed=TRUE),"Top_3_occupancy","Single_species")]
+  occupancy <- rbindlist(occupancy_rows)
+  region <- rbindlist(region_rows)
+  # Correct across seven predictors and both clades within each planned scenario.
+  # Missing tests remain NA; retain the full 14-test family.
+  for (v in c("p_max_spatial","p_max_spatial_k8","p_max_spatial_family","p_FC_max_unrestricted","p_FC_max_spatial","p_max_unrestricted")) {
+    tests[, (paste0(v,"_Holm")) := p.adjust(get(v),method="holm",n=2L*length(ENV)),by=.(Resolution,Min_species)]
+  }
+  # Check the observed correlations against 09 before publishing.
+  prev <- as.data.table(d09$associations)[Response=="proportion_ornamented" & Variable %in% ENV]
+  ck <- merge(tests,prev[,.(Resolution,Group,Min_species,Variable,n_pairs,spearman_rho)],by=c("Resolution","Group","Min_species","Variable"),all=TRUE)
+  if(nrow(ck)!=length(RES)*length(GROUPS)*length(THRESHOLDS)*length(ENV) || anyNA(ck$n_H3) ||
+     any(ck$n_H3!=ck$n_pairs) || any(is.finite(ck$rho)!=is.finite(ck$spearman_rho)) ||
+     any(abs(ck$rho-ck$spearman_rho)>1e-10,na.rm=TRUE)) stop("Observed correlations disagree with 09.")
+  setorder(tests,Resolution,Min_species,Group,Variable)
+  setorder(influence,Resolution,Group,Variable,Accepted_name)
+  setorder(spatial,Resolution,Min_species,Group,Measure)
+  # Plot both null envelopes on the same scale; they are not confidence intervals.
+  pdat <- copy(tests[Resolution==PRIMARY_RES & Min_species==1L])
+  pdat[, Variable := factor(Variable,levels=rev(ENV),labels=rev(c("Seafloor temperature","Sea-surface temperature","Depth","Bottom salinity","Surface chlorophyll-a","Distance to coast","Latitude")))]
+  pdat[, Group := factor(Group,levels=GROUPS)]
+  pdat[, supported := factor(ifelse(is.na(p_max_spatial_Holm),"Not tested",ifelse(p_max_spatial_Holm<=.05,"Supported","Not supported")),levels=c("Supported","Not supported","Not tested"))]
+  pdat <- rbindlist(list(
+    copy(pdat)[, `:=`(Null_model = "a  Species-label null", null_lower = species_null_lower, null_upper = species_null_upper)],
+    copy(pdat)[, `:=`(Null_model = "b  Spatial null", null_lower = spatial_null_lower, null_upper = spatial_null_upper)]))
+  pd <- ggplot2::position_dodge(width=.55)
+  p <- ggplot2::ggplot(pdat,ggplot2::aes(Variable,rho,colour=Group,group=Group))+
+    ggplot2::geom_hline(yintercept=0,colour="grey60",linetype="dashed")+
+    ggplot2::geom_linerange(ggplot2::aes(ymin=null_lower,ymax=null_upper),position=pd,linewidth=.8,alpha=.45,na.rm=TRUE)+
+    ggplot2::geom_point(ggplot2::aes(shape=supported),position=pd,size=2.7)+
+    ggplot2::scale_colour_manual(values=PALETTE)+ggplot2::scale_shape_manual(values=c(Supported=16,`Not supported`=1,`Not tested`=4),name="Holm-adjusted max test")+
+    ggplot2::facet_wrap(~Null_model,nrow=1)+ggplot2::coord_flip()+
+    ggplot2::labs(x=NULL,y="Association statistic",caption="Points: observed Spearman correlations. Bars: central 95% null envelopes, not confidence intervals.\nThe spatial null randomizes environmental rank scores; max test uses both nulls (Holm across 14 tests).")+
+    ggplot2::theme_classic(base_size=11,base_family="sans")+ggplot2::theme(legend.position="bottom",strip.background=ggplot2::element_blank(),strip.text=ggplot2::element_text(face="bold"),plot.caption=ggplot2::element_text(hjust=0))
+  pts <- rbindlist(residual_points,fill=TRUE)
+  p_res <- if(nrow(pts)) ggplot2::ggplot(pts[is.finite(lagged_residual)],ggplot2::aes(residual,lagged_residual,colour=Group))+
+    ggplot2::geom_point(ggplot2::aes(size=n_species),alpha=.45)+ggplot2::geom_hline(yintercept=0,colour="grey70")+
+    ggplot2::geom_vline(xintercept=0,colour="grey70")+ggplot2::facet_wrap(~Group)+ggplot2::scale_colour_manual(values=PALETTE)+
+    ggplot2::labs(x="Centred H3 mean deviance residual",y="Neighbour mean centred residual",size="Recorded species",caption="H3 resolution 4; at least three species. Exploratory diagnostic of the 08 fit; residuals are not assumed exchangeable for formal inference.")+
+    ggplot2::theme_classic(base_size=11)+ggplot2::theme(legend.position="bottom",plot.caption=ggplot2::element_text(hjust=0)) else
+    ggplot2::ggplot()+ggplot2::annotate("text",x=0,y=0,label="Residual diagnostic unavailable")+ggplot2::theme_void()
+  bundle <- list(schema_version="10.1",tests=tests,qc=spatial,permutation_draws=draws,graphs=graph_store,
+    species_influence=influence,occupancy=occupancy,regional_associations=region,moran_points=pts,
+    primary_resolution=PRIMARY_RES,resolutions=RES,richness_thresholds=THRESHOLDS,depth_limit_m=d09$primary_depth_limit_m,
+    settings=list(n_permutations=B,seed=SEED,k_neighbours=K,max_edge_km=MAX_KM,minimum_H3=MIN_H3,
+      minimum_species=MIN_SPECIES,minimum_per_trait_state=MIN_STATE,min_family_assignments=MIN_FAMILY_ASSIGNMENTS,
+      spatial_scenarios="All thresholds at res 4; threshold 1 at res 3 and 5; k=8 check at res 4 threshold 1",
+      primary_statistic="Equal-H3 Spearman; spatial null uses Pearson correlation of fixed response ranks and spectral environmental rank scores",
+      fourth_corner="Incidence-weighted Pearson correlation; log1p depth, chlorophyll, coast; unrestricted site and species max test (benchmark); spatial site null at res 4 threshold 1",
+      family_null="Shuffle traits within known families; unknown families fixed as singletons. Enumerate distinct assignments when 20 to 2000 are available; otherwise use Monte Carlo above 2000.",
+      residual_null="Exploratory permutation of fitted species residuals; unequal leverage and residual variance limit exchangeability.",
+      limits="Conditional randomization; no correction for unknown sampling effort or phylogeny; spatial graph is not a marine dispersal model",
+      multiple_testing="Holm across 14 clade-predictor tests within each scenario; no significance-based threshold selection"),
+    source_md5=d09$source_md5,input_md5=hashes,package_versions=setNames(vapply(packages,function(x)as.character(packageVersion(x)),character(1)),packages),session_info=sessionInfo())
+  for (f in paths) dir.create(dirname(f),recursive=TRUE,showWarnings=FALSE)
+  stage <- tempfile("10_stage_",tmpdir="outputs"); dir.create(stage)
+  on.exit(unlink(stage,recursive=TRUE),add=TRUE)
+  tmp <- setNames(file.path(stage,basename(paths)),names(paths))
+  saveRDS(bundle,tmp[["bundle"]]); fwrite(tests,tmp[["tests"]],na=""); fwrite(spatial,tmp[["spatial"]],na=""); fwrite(influence,tmp[["influence"]],na="")
+  ggplot2::ggsave(tmp[["effects"]],p,width=12,height=6,dpi=350,bg="white")
+  ggplot2::ggsave(tmp[["residual"]],p_res,width=10,height=5,dpi=350,bg="white")
+  if(any(!file.exists(tmp)) || any(file.info(tmp)$size<=0) || !identical(tools::md5sum(inputs),hashes)) stop("Output staging failed or inputs changed.")
+  if(!all(file.copy(tmp,paths,overwrite=TRUE)) || !identical(unname(tools::md5sum(tmp)),unname(tools::md5sum(paths)))) stop("Output replacement failed. Rerun 10.")
+  message("10 | Primary associations:")
+  print(tests[Resolution==PRIMARY_RES & Min_species==1L,.(Group,Variable,rho,p_species,p_spatial,p_max_spatial,p_max_spatial_Holm,p_species_within_family,fourth_corner_r,p_FC_max_spatial,p_FC_max_spatial_Holm,status)],nrows=Inf)
+  message("10 | Family null coverage:")
+  print(unique(tests[Resolution==PRIMARY_RES & Min_species==1L, .(Group, n_mixed_families, n_family_draws, family_status)]))
+  message("10 | Spatial diagnostics:"); print(spatial[Resolution==PRIMARY_RES],nrows=Inf)
+  message("10 | Largest changes in rho after species deletion:")
+  print(influence[Resolution==PRIMARY_RES & Variable %in% c("SFT","Depth","Distance_to_coast_km")][order(-abs(delta_rho))][1:12],nrows=Inf)
+  message("10 | Outputs:"); print(unname(paths))
+  message("10 | Completed. Use 09 for incidence and 10 for conditional inference in 11–12.")
+  invisible(bundle)
+}
+
+main()
