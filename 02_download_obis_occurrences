@@ -1,0 +1,386 @@
+# 02 | Download OBIS occurrences by region and clade
+# Run from the project root after script 01.
+# Keep the original records; cleaning and species selection take place in 03-04.
+
+study_area_file <- "outputs/study_areas.rds"
+raw_file <- "outputs/02_raw_obis_all.rds"
+audit_file <- "outputs/tables/02_obis_query_audit.csv"
+cache_root <- "outputs/cache/02_obis"
+
+regions <- c("Mediterranean", "Atl-North", "Atl-South")
+groups <- c("Brachiopoda", "Bivalvia")
+# Download missing queries only when building a new raw dataset.
+ALLOW_DOWNLOADS <- FALSE
+# Review any warnings before allowing a new response to be cached.
+ALLOW_QUERY_WARNINGS <- FALSE
+MAX_ATTEMPTS <- 3L
+REQUEST_PAUSE_SEC <- 0.5
+if (!is.logical(ALLOW_DOWNLOADS) || length(ALLOW_DOWNLOADS) != 1L ||
+    is.na(ALLOW_DOWNLOADS) || !is.logical(ALLOW_QUERY_WARNINGS) ||
+    length(ALLOW_QUERY_WARNINGS) != 1L || is.na(ALLOW_QUERY_WARNINGS) ||
+    length(MAX_ATTEMPTS) != 1L || !is.finite(MAX_ATTEMPTS) ||
+    MAX_ATTEMPTS < 1 || MAX_ATTEMPTS != floor(MAX_ATTEMPTS) ||
+    length(REQUEST_PAUSE_SEC) != 1L || !is.finite(REQUEST_PAUSE_SEC) ||
+    REQUEST_PAUSE_SEC < 0) {
+  stop("Invalid OBIS retry or request-pause settings.")
+}
+
+required_packages <- c("sf", "data.table")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages)) {
+  stop("Missing R packages: ", paste(missing_packages, collapse = ", "))
+}
+if (!file.exists(study_area_file)) {
+  stop("Missing ", study_area_file, ". Run script 01 first.")
+}
+
+study_areas <- readRDS(study_area_file)
+exclusion <- attr(study_areas, "spatial_exclusion")
+if (!is.list(exclusion) ||
+    !identical(exclusion$removed_from, "Atl-North") ||
+    !identical(exclusion$longitude_min, -16) ||
+    !identical(exclusion$longitude_max, -10) ||
+    !identical(exclusion$latitude_min_exclusive, 62)) {
+  stop("The Iceland exclusion metadata are missing or inconsistent. Run script 01 again.")
+}
+if (!inherits(study_areas, "sf") ||
+    !"Region" %in% names(study_areas) ||
+    nrow(study_areas) != length(regions) ||
+    anyDuplicated(as.character(study_areas$Region)) ||
+    !setequal(as.character(study_areas$Region), regions) ||
+    is.na(sf::st_crs(study_areas))) {
+  stop("Script 01 output lacks the required study regions or CRS.")
+}
+study_areas <- sf::st_transform(study_areas, 4326)
+geometry_valid <- sf::st_is_valid(study_areas)
+if (any(sf::st_is_empty(study_areas)) ||
+    anyNA(geometry_valid) || !all(geometry_valid)) {
+  stop("Invalid study-region geometry in ", study_area_file)
+}
+
+# Keep this signature unchanged: script 03 uses the same geometry check.
+region_wkts <- setNames(vapply(regions, function(region) {
+  sf::st_as_text(sf::st_geometry(
+    study_areas[study_areas$Region == region, , drop = FALSE]
+  ))[[1L]]
+}, character(1)), regions)
+# Match both LF and CRLF signatures used by the original text-mode writes.
+signature <- paste0("OBIS broad-group query v1\n",
+                    paste(regions, region_wkts, sep = ":", collapse = "\n"), "\n")
+signature_md5 <- function(x) {
+  path <- tempfile(pattern = "obis_geometry_")
+  on.exit(unlink(path), add = TRUE)
+  writeBin(charToRaw(x), path)
+  unname(tools::md5sum(path))
+}
+geometry_hashes <- unique(c(signature_md5(signature),
+                            signature_md5(gsub("\n", "\r\n", signature, fixed = TRUE))))
+if (anyNA(geometry_hashes)) stop("Could not calculate the study-area checksum.")
+# Use the existing archive, regardless of the operating system.
+cache_paths <- file.path(cache_root, paste0("area_", geometry_hashes))
+archived <- vapply(cache_paths, function(path) {
+  dir.exists(path) && length(list.files(path, pattern = "\\.rds$")) > 0L
+}, logical(1))
+if (sum(archived) > 1L) {
+  stop("Two matching OBIS archives exist. Keep only the verified original archive in cache_root.")
+}
+area_md5 <- if (any(archived)) geometry_hashes[archived][1L] else geometry_hashes[1L]
+cache_dir <- file.path(cache_root, paste0("area_", area_md5))
+dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(dirname(audit_file), recursive = TRUE, showWarnings = FALSE)
+raw_exists <- file.exists(raw_file)
+
+required_obis_fields <- c(
+  "scientificName", "decimalLongitude", "decimalLatitude"
+)
+
+# Save each successful query separately. Never replace an existing cache.
+save_checkpoint <- function(object, path) {
+  temporary <- tempfile(pattern = ".obis_", tmpdir = dirname(path),
+                        fileext = ".rds")
+  on.exit(unlink(temporary), add = TRUE)
+  saveRDS(object, temporary)
+  if (file.exists(path) || !file.rename(temporary, path)) {
+    stop("Could not save RDS: ", path)
+  }
+}
+
+read_checkpoint <- function(path, region, group, geometry_wkt) {
+  checkpoint <- tryCatch(readRDS(path), error = function(e) {
+    stop("Cannot read OBIS checkpoint ", path, ": ", conditionMessage(e))
+  })
+  if (!is.list(checkpoint) || !is.list(checkpoint$metadata)) {
+    stop("Invalid OBIS cache: ", path)
+  }
+  meta <- checkpoint$metadata
+  records <- checkpoint$records
+  if (!identical(meta$schema_version, 1L) ||
+      !identical(meta$study_area_md5, area_md5) ||
+      !identical(meta$Region, region) ||
+      !identical(meta$Group, group) ||
+      !identical(meta$geometry_wkt, geometry_wkt) ||
+      length(meta$retrieved_utc) != 1L || is.na(meta$retrieved_utc) ||
+      length(meta$robis_version) != 1L || is.na(meta$robis_version) ||
+      !is.data.frame(records) ||
+      !identical(meta$n_records, nrow(records))) {
+    stop("OBIS checkpoint metadata mismatch: ", path)
+  }
+  if (!nrow(records) || anyDuplicated(names(records)) ||
+      !all(required_obis_fields %in% names(records))) {
+    stop("Empty cache or invalid occurrence fields: ", path)
+  }
+  checkpoint
+}
+
+fetch_obis <- function(group, geometry_wkt) {
+  if (!requireNamespace("robis", quietly = TRUE)) {
+    return(list(records = NULL, attempts = 0L,
+                error = "Missing R package: robis", warnings = NA_character_))
+  }
+  last_error <- NA_character_
+  for (attempt in seq_len(MAX_ATTEMPTS)) {
+    query_warnings <- character()
+    response <- tryCatch(
+      withCallingHandlers(
+        robis::occurrence(scientificname = group, geometry = geometry_wkt,
+                          verbose = FALSE),
+        warning = function(w) {
+          query_warnings <<- c(query_warnings, conditionMessage(w))
+          invokeRestart("muffleWarning")
+        }
+      ),
+      error = function(e) e
+    )
+    warning_text <- if (length(query_warnings)) {
+      paste(unique(query_warnings), collapse = " | ")
+    } else NA_character_
+
+    if (inherits(response, "error")) {
+      last_error <- conditionMessage(response)
+    } else if (!is.data.frame(response)) {
+      last_error <- "OBIS returned a non-tabular response"
+    } else if (!nrow(response)) {
+      last_error <- "Empty response; check the query before accepting it"
+    } else if (anyDuplicated(names(response)) ||
+               !all(required_obis_fields %in% names(response))) {
+      last_error <- "OBIS response has missing or duplicated fields"
+    } else if (length(query_warnings) && !ALLOW_QUERY_WARNINGS) {
+      last_error <- paste("Query returned warnings:", warning_text)
+    } else {
+      return(list(records = response, attempts = attempt,
+                  error = NA_character_, warnings = warning_text))
+    }
+
+    if (attempt < MAX_ATTEMPTS) Sys.sleep(2^(attempt - 1L))
+  }
+  list(records = NULL, attempts = MAX_ATTEMPTS, error = last_error,
+       warnings = warning_text)
+}
+
+audit_row <- function(region, group, status, records, metadata,
+                      attempts, issue = NA_character_,
+                      warnings = NA_character_) {
+  n <- if (is.data.frame(records)) nrow(records) else NA_integer_
+  names_present <- if (is.data.frame(records)) names(records) else character()
+  species <- if ("scientificName" %in% names_present) {
+    as.character(records$scientificName)
+  } else character()
+  n_datasets <- if ("datasetID" %in% names_present) {
+    ids <- trimws(as.character(records$datasetID))
+    length(unique(ids[!is.na(ids) & nzchar(ids)]))
+  } else NA_integer_
+  data.frame(
+    Region = region, Group = group, Status = status,
+    n_records = n,
+    n_raw_names = if ("scientificName" %in% names_present) {
+      length(unique(species[!is.na(species)]))
+    } else NA_integer_,
+    n_datasets = n_datasets,
+    has_id = "id" %in% names_present,
+    has_occurrence_status = "occurrenceStatus" %in% names_present,
+    has_habitat = "habitat" %in% names_present,
+    has_min_depth = "minimumDepthInMeters" %in% names_present,
+    has_max_depth = "maximumDepthInMeters" %in% names_present,
+    retrieved_utc = if (!is.null(metadata)) metadata$retrieved_utc else NA_character_,
+    robis_version = if (!is.null(metadata$robis_version)) {
+      metadata$robis_version
+    } else NA_character_,
+    query_warnings = if (!is.null(metadata$query_warnings)) {
+      metadata$query_warnings
+    } else warnings,
+    attempts = attempts,
+    area_md5 = area_md5,
+    Issue = issue,
+    stringsAsFactors = FALSE
+  )
+}
+
+# One query per region and clade. No species shortlist is used.
+raw_parts <- list()
+audit_rows <- list()
+for (region in regions) {
+  geometry_wkt <- region_wkts[[region]]
+  if (nchar(geometry_wkt) > 3500L) {
+    warning("Long OBIS WKT query for ", region, ": ", nchar(geometry_wkt),
+            " characters; check API response carefully.")
+  }
+
+  for (group in groups) {
+    cache_file <- file.path(cache_dir, paste0(
+      gsub("[^A-Za-z0-9]+", "_", region), "_", group, ".rds"
+    ))
+    records <- NULL
+    metadata <- NULL
+    attempts <- 0L
+    issue <- NA_character_
+    query_warnings <- NA_character_
+
+    if (file.exists(cache_file)) {
+      checkpoint <- tryCatch(
+        read_checkpoint(cache_file, region, group, geometry_wkt),
+        error = function(e) e
+      )
+      if (inherits(checkpoint, "error")) {
+        status <- "invalid_cache"
+        issue <- conditionMessage(checkpoint)
+      } else {
+        records <- checkpoint$records
+        metadata <- checkpoint$metadata
+        status <- "cached"
+      }
+    } else if (raw_exists) {
+      status <- "missing_cache"
+      issue <- "Raw dataset already exists; restore the original cache"
+    } else if (!ALLOW_DOWNLOADS) {
+      status <- "missing_cache"
+      issue <- "Downloads disabled; no matching checkpoint"
+    } else {
+      message("02 | Querying OBIS: ", region, " / ", group)
+      fetched <- fetch_obis(group, geometry_wkt)
+      records <- fetched$records
+      attempts <- fetched$attempts
+      issue <- fetched$error
+      query_warnings <- fetched$warnings
+      if (is.null(records)) {
+        status <- "download_failed"
+      } else {
+        metadata <- list(
+          schema_version = 1L,
+          study_area_md5 = area_md5,
+          Region = region,
+          Group = group,
+          geometry_wkt = geometry_wkt,
+          retrieved_utc = format(Sys.time(), tz = "UTC", usetz = TRUE),
+          robis_version = as.character(utils::packageVersion("robis")),
+          n_records = nrow(records),
+          query_warnings = fetched$warnings
+        )
+        save_checkpoint(list(metadata = metadata, records = records), cache_file)
+        status <- "downloaded"
+      }
+      Sys.sleep(REQUEST_PAUSE_SEC)
+    }
+
+    audit_rows[[length(audit_rows) + 1L]] <- audit_row(
+      region, group, status, records, metadata, attempts, issue, query_warnings
+    )
+    if (is.data.frame(records) && nrow(records)) {
+      records$Region <- region
+      records$Group <- group
+      raw_parts[[length(raw_parts) + 1L]] <- records
+    }
+  }
+}
+
+query_audit <- data.table::rbindlist(audit_rows, use.names = TRUE)
+
+write_audit <- function(raw_status) {
+  query_audit[, combined_raw_status := raw_status]
+  data.table::fwrite(query_audit, audit_file, na = "")
+}
+
+if (nrow(query_audit) != length(regions) * length(groups) ||
+    anyDuplicated(query_audit[, .(Region, Group)]) ||
+    any(!query_audit$Status %in% c("downloaded", "cached"))) {
+  write_audit("not_written")
+  stop("OBIS queries are incomplete. See ", audit_file,
+       ". Existing raw data and caches were not replaced.")
+}
+
+if (!length(raw_parts)) {
+  write_audit("not_written")
+  stop("OBIS queries returned no occurrence records.")
+}
+raw_obis <- data.table::rbindlist(raw_parts, use.names = TRUE, fill = TRUE)
+mandatory <- c(required_obis_fields, "Region", "Group")
+if (!all(mandatory %in% names(raw_obis)) ||
+    anyDuplicated(names(raw_obis)) ||
+    nrow(raw_obis) != sum(query_audit$n_records)) {
+  write_audit("not_written")
+  stop("Combined OBIS data failed the record-count or field check.")
+}
+
+# Check all six counts, not just the combined total.
+combined_counts <- raw_obis[, .(n_combined = .N), by = .(Region, Group)]
+count_check <- merge(query_audit[, .(Region, Group, n_records)],
+                     combined_counts, by = c("Region", "Group"), all = TRUE)
+if (nrow(count_check) != nrow(query_audit) ||
+    anyNA(count_check$n_combined) || anyNA(count_check$n_records) ||
+    any(count_check$n_combined != count_check$n_records)) {
+  write_audit("not_written")
+  stop("Combined records do not match the six query counts.")
+}
+
+# Keep all source fields and record order, including missing values and duplicates.
+raw_obis[, `:=`(Region = as.character(Region), Group = as.character(Group))]
+rm(raw_parts, records)
+if (exists("checkpoint", inherits = FALSE)) rm(checkpoint)
+
+if (raw_exists) {
+  # Keep the original snapshot and its metadata when the cached data agree.
+  previous <- tryCatch(readRDS(raw_file), error = function(e) e)
+  if (inherits(previous, "error")) {
+    write_audit("not_replaced")
+    stop("Cannot read existing raw dataset: ", conditionMessage(previous))
+  }
+  previous_meta <- attr(previous, "obis_query_metadata")
+  same_data <- is.data.frame(previous) &&
+    is.list(previous_meta) &&
+    identical(previous_meta$study_area_md5, area_md5) &&
+    identical(previous_meta$n_partitions, 6L) &&
+    identical(names(previous), names(raw_obis)) &&
+    nrow(previous) == nrow(raw_obis) &&
+    all(vapply(names(raw_obis), function(field) {
+      identical(previous[[field]], raw_obis[[field]])
+    }, logical(1)))
+
+  if (!same_data) {
+    write_audit("not_replaced")
+    stop("Existing raw data differ from the caches or study geometry. ",
+         "Keep the original files and review the differences before rebuilding.")
+  }
+  write_audit("retained")
+  message("02 | Existing raw dataset retained; all columns match the caches.")
+  rm(previous)
+} else {
+  attr(raw_obis, "obis_query_metadata") <- list(
+    source = "OBIS", study_area_md5 = area_md5,
+    completed_utc = format(Sys.time(), tz = "UTC", usetz = TRUE),
+    n_partitions = nrow(query_audit),
+    cache_directory = cache_dir
+  )
+  tryCatch(save_checkpoint(raw_obis, raw_file), error = function(e) {
+    write_audit("not_written")
+    stop(conditionMessage(e), call. = FALSE)
+  })
+  write_audit("created")
+  message("02 | Raw dataset saved: ", raw_file)
+}
+
+message("02 | Query counts:")
+print(query_audit[, .(Region, Group, Status, n_records, retrieved_utc)])
+message("02 | Unfiltered occurrence records: ",
+        format(nrow(raw_obis), big.mark = ","))
+message("02 | Query audit: ", audit_file)
