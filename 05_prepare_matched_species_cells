@@ -1,0 +1,260 @@
+# 05 | Prepare species-cell data and summarise the matched species pool
+# Run from the project root after script 04.
+
+occurrence_file <- "outputs/04_matched_occurrences_for_05.rds"
+species_file <- "outputs/04_validated_species_master.rds"
+cell_file <- "outputs/05_matched_species_cells.rds"
+summary_file <- "outputs/tables/05_matched_data_summary.csv"
+
+grid_resolution <- 0.01
+regions <- c("Mediterranean", "Atl-North", "Atl-South")
+groups <- c("Bivalvia", "Brachiopoda")
+evidence_levels <- c("Species_verified", "Higher_taxon_inferred")
+tci_mapping <- c(a = 0L, b = 1L, c = 1L, d = 3L, e = 2L)
+
+if (!requireNamespace("data.table", quietly = TRUE)) {
+  stop("Missing R package: data.table")
+}
+suppressPackageStartupMessages(library(data.table))
+if (!all(file.exists(c(occurrence_file, species_file)))) {
+  stop("Run script 04 from the project root first.")
+}
+
+dt <- as.data.table(readRDS(occurrence_file))
+master <- as.data.table(readRDS(species_file))
+occ_meta <- attr(dt, "screening_metadata")
+master_meta <- attr(master, "screening_metadata")
+if (!is.list(occ_meta) || !identical(occ_meta, master_meta) ||
+    !identical(occ_meta$grid_resolution_degrees, grid_resolution)) {
+  stop("The two outputs from script 04 have different screening settings.")
+}
+
+trait_fields <- c("Group", "Accepted_name", "AphiaID", "species_std",
+                  "Family", "Genus", "TCI", "TCI_score", "Ornamented",
+                  "Ecology_status")
+required_occ <- c(trait_fields, "Region", "decimalLongitude", "decimalLatitude",
+                  "lon_cell", "lat_cell", "Raw_row_index")
+required_master <- c(trait_fields, "Ecology_join_result", "n_occurrences",
+                     "n_occupied_grid_cells")
+if (!nrow(dt) || !all(required_occ %in% names(dt)) ||
+    anyDuplicated(names(dt))) {
+  stop("Missing or duplicated occurrence fields: ",
+       paste(setdiff(required_occ, names(dt)), collapse = ", "))
+}
+if (!all(required_master %in% names(master)) || anyDuplicated(names(master))) {
+  stop("Missing or duplicated fields in the validated species master: ",
+       paste(setdiff(required_master, names(master)), collapse = ", "))
+}
+
+# Check coordinates, cell indices and the original record keys.
+numeric_fields <- c("decimalLongitude", "decimalLatitude", "lon_cell",
+                    "lat_cell", "Raw_row_index")
+if (!all(vapply(dt[, ..numeric_fields], is.numeric, logical(1))) ||
+    any(!is.finite(as.matrix(dt[, ..numeric_fields]))) ||
+    any(dt$decimalLongitude < -180 | dt$decimalLongitude > 180) ||
+    any(dt$decimalLatitude < -90 | dt$decimalLatitude > 90) ||
+    any(dt$Raw_row_index < 1 | dt$Raw_row_index != floor(dt$Raw_row_index)) ||
+    anyDuplicated(dt$Raw_row_index) ||
+    any(!dt$Group %in% groups) || any(!dt$Region %in% regions) ||
+    !setequal(dt$Group, groups)) {
+  stop("Invalid coordinates, record keys, groups or regions in script 04 data.")
+}
+if (any(dt$lon_cell != floor((dt$decimalLongitude + 180) / grid_resolution)) ||
+    any(dt$lat_cell != floor((dt$decimalLatitude + 90) / grid_resolution))) {
+  stop("Cell indices do not match the 0.01-degree grid in script 04.")
+}
+
+# Use the same trait codes in the occurrence data and species master.
+normalise_traits <- function(d) {
+  d[, TCI := tolower(trimws(as.character(TCI)))]
+  d[, TCI_score := suppressWarnings(as.numeric(as.character(TCI_score)))]
+  binary <- tolower(trimws(as.character(d$Ornamented)))
+  if (any(!d$TCI %in% names(tci_mapping)) || anyNA(d$TCI_score) ||
+      any(d$TCI_score != unname(tci_mapping[d$TCI])) ||
+      any(!binary %in% c("0", "1", "false", "true"))) {
+    stop("Invalid TCI or ornamentation code in script 04 data.")
+  }
+  d[, Binary_Trait := as.integer(binary %in% c("1", "true"))]
+  if (any(d$Binary_Trait != as.integer(d$TCI_score > 0))) {
+    stop("Binary ornamentation disagrees with TCI.")
+  }
+  d
+}
+check_traits <- function(d) {
+  text_fields <- c("Group", "Accepted_name", "species_std", "Family", "Genus")
+  if (any(vapply(d[, ..text_fields], function(x) {
+    anyNA(x) || any(!nzchar(trimws(as.character(x))))
+  }, logical(1))) || anyNA(d$AphiaID) ||
+      any(!is.finite(suppressWarnings(as.numeric(as.character(d$AphiaID))))) ||
+      any(!d$Ecology_status %in% evidence_levels)) {
+    stop("Missing species identity, taxonomy or ecology evidence label.")
+  }
+}
+
+dt <- normalise_traits(dt)
+check_traits(dt)
+# Keep the cell schema used by scripts 07-12.
+species_attributes <- unique(dt[, .(
+  Group, Accepted_name, AphiaID, species_std, Family, Genus,
+  TCI, TCI_score, Binary_Trait, Ecology_status
+)])
+eligible <- copy(master[Ecology_join_result == "Eligible_for_05"])
+eligible <- normalise_traits(eligible)
+check_traits(eligible)
+species_keys <- c("Group", "Accepted_name")
+if (anyDuplicated(species_attributes, by = species_keys) ||
+    anyDuplicated(species_attributes$AphiaID) ||
+    anyDuplicated(eligible, by = species_keys) ||
+    anyDuplicated(eligible$AphiaID) || nrow(eligible) != nrow(species_attributes)) {
+  stop("Conflicting or missing species in the matched data and master.")
+}
+
+# Compare all fixed species attributes, not just the species names.
+master_traits <- eligible[, names(species_attributes), with = FALSE]
+observed_traits <- copy(species_attributes)
+setorderv(master_traits, species_keys)
+setorderv(observed_traits, species_keys)
+if (!all(vapply(names(observed_traits), function(field) {
+  identical(as.character(observed_traits[[field]]),
+            as.character(master_traits[[field]]))
+}, logical(1)))) {
+  stop("Species identities or trait codes differ between the two script 04 outputs.")
+}
+
+# Keep the first observed location in each regional species-cell.
+# This preserves the coordinates used for the existing environmental grid.
+setorder(dt, Group, Region, Accepted_name, lon_cell, lat_cell, Raw_row_index)
+cell_keys <- c("Group", "Region", "Accepted_name", "AphiaID", "lon_cell", "lat_cell")
+cells <- dt[, .(
+  decimalLongitude = decimalLongitude[1L],
+  decimalLatitude = decimalLatitude[1L],
+  n_occurrences = .N
+), by = cell_keys]
+cells <- merge(cells, species_attributes,
+               by = c("Group", "Accepted_name", "AphiaID"),
+               all.x = TRUE, sort = FALSE)
+if (sum(cells$n_occurrences) != nrow(dt) || anyDuplicated(cells, by = cell_keys) ||
+    anyNA(cells$Binary_Trait) || anyNA(cells$TCI_score)) {
+  stop("Species-cell aggregation failed.")
+}
+
+# The environmental join requires unique species-cells across regions.
+if (anyDuplicated(cells, by = c("Group", "Accepted_name", "lon_cell", "lat_cell"))) {
+  stop("A species occupies the same 0.01-degree cell in multiple regions. Review region keys before running 07.")
+}
+
+# Check each species against the counts recorded in script 04.
+counts <- cells[, .(n_occurrences = sum(n_occurrences),
+                    n_occupied_grid_cells = .N), by = species_keys]
+reference <- eligible[, .(Group, Accepted_name, n_occurrences, n_occupied_grid_cells)]
+setorderv(counts, species_keys)
+setorderv(reference, species_keys)
+if (!all(vapply(names(counts), function(field) {
+  identical(as.character(counts[[field]]), as.character(reference[[field]]))
+}, logical(1)))) {
+  stop("Occurrence or regional species-cell counts differ from script 04.")
+}
+
+# Count each species once per region and once in the pooled summary.
+# The existing n_species_cells field counts regional rows; the extra field
+# counts species-cells without the region key, including in the pooled data.
+summarise_pool <- function(d, region) {
+  sp <- unique(d[, .(Group, Accepted_name, Family, Genus, Ecology_status,
+                     Binary_Trait, TCI, TCI_score)])
+  species_summary <- sp[, .(
+    n_species = .N,
+    n_ornamented_species = sum(Binary_Trait),
+    proportion_ornamented = mean(Binary_Trait),
+    mean_TCI_species = mean(TCI_score),
+    n_TCI_0_1 = sum(TCI_score <= 1),
+    n_species_verified = sum(Ecology_status == "Species_verified"),
+    n_higher_taxon_inferred = sum(Ecology_status == "Higher_taxon_inferred"),
+    n_families = uniqueN(Family),
+    n_genera = uniqueN(Genus),
+    n_non_ornamented_species = sum(Binary_Trait == 0L),
+    n_TCI_a = sum(TCI == "a"), n_TCI_b = sum(TCI == "b"),
+    n_TCI_c = sum(TCI == "c"), n_TCI_e = sum(TCI == "e"),
+    n_TCI_d = sum(TCI == "d")
+  ), by = Group]
+  occupancy_summary <- d[, .(
+    n_species_cells = .N,
+    n_occurrences = sum(n_occurrences),
+    n_geographic_cells = uniqueN(.SD[, .(lon_cell, lat_cell)]),
+    n_unique_species_cells = uniqueN(.SD[, .(Accepted_name, lon_cell, lat_cell)])
+  ), by = Group, .SDcols = c("Accepted_name", "lon_cell", "lat_cell", "n_occurrences")]
+  per_species <- unique(d[, .(Group, Accepted_name, lon_cell, lat_cell)])[
+    , .(n_cells = .N), by = .(Group, Accepted_name)]
+  occupancy_sp <- per_species[, .(
+    median_cells_per_species = as.numeric(median(n_cells)),
+    min_cells_per_species = min(n_cells),
+    max_cells_per_species = max(n_cells),
+    n_single_cell_species = sum(n_cells == 1L)
+  ), by = Group]
+  out <- merge(species_summary, occupancy_summary, by = "Group")
+  out <- merge(out, occupancy_sp, by = "Group")
+  out[, Region := region]
+  out[, n_extra_regional_cell_rows := n_species_cells - n_unique_species_cells]
+  out
+}
+summary <- rbindlist(c(list(summarise_pool(cells, "All")),
+                      lapply(regions, function(r) summarise_pool(cells[Region == r], r))),
+                     use.names = TRUE)
+# Keep the original summary columns first.
+original_columns <- c("Group", "Region", "n_species", "n_ornamented_species",
+                      "proportion_ornamented", "mean_TCI_species", "n_TCI_0_1",
+                      "n_species_verified", "n_higher_taxon_inferred", "n_families",
+                      "n_species_cells", "n_occurrences", "n_geographic_cells")
+setcolorder(summary, c(original_columns, setdiff(names(summary), original_columns)))
+setorder(summary, Group, Region)
+pooled <- summary[Region == "All"]
+if (sum(pooled$n_species) != nrow(species_attributes) ||
+    sum(pooled$n_occurrences) != nrow(dt) ||
+    sum(pooled$n_species_cells) != nrow(cells) ||
+    any(summary$n_species != summary$n_species_verified + summary$n_higher_taxon_inferred) ||
+    any(summary$n_species != summary$n_TCI_a + summary$n_TCI_b + summary$n_TCI_c +
+          summary$n_TCI_e + summary$n_TCI_d) ||
+    any(summary$n_ornamented_species != summary$n_species - summary$n_TCI_a) ||
+    any(summary$n_TCI_0_1 != summary$n_TCI_a + summary$n_TCI_b + summary$n_TCI_c) ||
+    any(summary$n_extra_regional_cell_rows < 0) ||
+    any(summary[Region != "All", n_extra_regional_cell_rows] != 0)) {
+  stop("Dataset summary counts do not agree.")
+}
+
+# Keep an existing cell snapshot only if every column and row matches.
+dir.create(dirname(cell_file), showWarnings = FALSE, recursive = TRUE)
+dir.create(dirname(summary_file), showWarnings = FALSE, recursive = TRUE)
+if (file.exists(cell_file)) {
+  old <- readRDS(cell_file)
+  same <- is.data.frame(old) && nrow(old) == nrow(cells) &&
+    identical(names(old), names(cells)) &&
+    all(vapply(names(cells), function(field) {
+      identical(old[[field]], cells[[field]])
+    }, logical(1)))
+  if (!same) {
+    stop("Existing cell data differ: ", cell_file,
+         ". Archive the old outputs and review the changes before rerunning 06-12.")
+  }
+  message("05 | Existing species-cell data retained: ", cell_file)
+  rm(old)
+} else {
+  temporary <- tempfile(pattern = ".species_cells_", tmpdir = dirname(cell_file),
+                        fileext = ".rds")
+  saveRDS(cells, temporary)
+  if (file.exists(cell_file) || !file.rename(temporary, cell_file)) {
+    unlink(temporary)
+    stop("Could not save species-cell data: ", cell_file)
+  }
+  message("05 | Species-cell data saved: ", cell_file)
+}
+fwrite(summary, summary_file, na = "")
+
+message("05 | Matched species, before environmental and depth screening:")
+print(pooled[, .(Group, n_species, n_ornamented_species,
+                 n_species_verified, n_higher_taxon_inferred,
+                 n_species_cells, n_unique_species_cells, n_occurrences,
+                 n_geographic_cells, n_extra_regional_cell_rows)])
+message("05 | Species-cell rows: ", format(nrow(cells), big.mark = ","),
+        "; occurrences: ", format(nrow(dt), big.mark = ","))
+message("05 | Occupied geographic cells (both groups): ",
+        format(uniqueN(cells[, .(lon_cell, lat_cell)]), big.mark = ","))
+message("05 | Dataset summary: ", summary_file)
