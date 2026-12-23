@@ -1,0 +1,382 @@
+# 06 | Spatial coverage before environmental screening
+# Run after 05. The optional map compares trait-coded and ecologically matched taxa.
+# Final manuscript maps use the primary assemblages from 09.
+
+occurrence_file <- "outputs/04_matched_occurrences_for_05.rds"
+species_file <- "outputs/04_validated_species_master.rds"
+clean_file <- "outputs/03_obis_occurrences_cleaned.rds"
+pre_h3_file <- "outputs/06_h3_pre_ecology_summary.rds"
+h3_file <- "outputs/06_h3_ornamentation_summary.rds"
+qc_file <- "outputs/tables/06_spatial_coverage_qc.csv"
+figure_file <- "outputs/figures/06_ornamentation_prevalence_H3.png"
+
+H3_RESOLUTION <- 4L
+QC_RICHNESS_THRESHOLD <- 5L
+RICHNESS_THRESHOLDS <- c(1L, 2L, 3L, 5L, 10L)
+SAVE_PREVIEW_MAP <- TRUE
+# Five species is a reference for coverage QC, not an analysis filter.
+# The preview shows every cell with a usable trait code.
+MAP_MIN_SPECIES <- 1L
+groups <- c("Bivalvia", "Brachiopoda")
+tci_mapping <- c(a = 0L, b = 1L, c = 1L, e = 2L, d = 3L)
+
+packages <- c("data.table", "h3jsr", if (SAVE_PREVIEW_MAP)
+  c("sf", "ggplot2", "rnaturalearth"))
+missing_packages <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages)) {
+  stop("Missing R packages: ", paste(missing_packages, collapse = ", "))
+}
+suppressPackageStartupMessages(library(data.table))
+if (!all(file.exists(c(occurrence_file, species_file, clean_file)))) {
+  stop("Run scripts 03 and 04 from the project root first.")
+}
+is_whole <- function(x) is.numeric(x) && all(is.finite(x) & x == floor(x))
+if (length(H3_RESOLUTION) != 1L || !is_whole(H3_RESOLUTION) ||
+    H3_RESOLUTION < 0L || H3_RESOLUTION > 15L ||
+    length(QC_RICHNESS_THRESHOLD) != 1L || !is_whole(QC_RICHNESS_THRESHOLD) ||
+    QC_RICHNESS_THRESHOLD < 1L || !is_whole(RICHNESS_THRESHOLDS) ||
+    any(RICHNESS_THRESHOLDS < 1L) ||
+    length(MAP_MIN_SPECIES) != 1L || !is_whole(MAP_MIN_SPECIES) ||
+    MAP_MIN_SPECIES != 1L) {
+  stop("Invalid H3 resolution or richness threshold.")
+}
+thresholds <- sort(unique(c(RICHNESS_THRESHOLDS, QC_RICHNESS_THRESHOLD)))
+
+dt <- as.data.table(readRDS(occurrence_file))
+master <- as.data.table(readRDS(species_file))
+meta <- attr(dt, "screening_metadata")
+if (!is.list(meta) || !identical(meta, attr(master, "screening_metadata")) ||
+    !identical(meta$grid_resolution_degrees, 0.01)) {
+  stop("The two outputs from script 04 have different screening settings.")
+}
+trait_fields <- c("Group", "Accepted_name", "AphiaID", "TCI", "TCI_score", "Ornamented")
+coordinate_fields <- c("decimalLongitude", "decimalLatitude", "lon_cell", "lat_cell")
+if (!nrow(dt) || !all(c(trait_fields, coordinate_fields) %in% names(dt)) ||
+    !all(c(trait_fields, "Ecology_join_result", "n_occurrences") %in% names(master))) {
+  stop("Missing species or coordinate fields in script 04 data.")
+}
+if (!all(vapply(dt[, ..coordinate_fields], is.numeric, logical(1))) ||
+    any(!is.finite(as.matrix(dt[, ..coordinate_fields]))) ||
+    any(abs(dt$decimalLongitude) > 180 | abs(dt$decimalLatitude) > 90) ||
+    any(dt$lon_cell != floor((dt$decimalLongitude + 180) / 0.01)) ||
+    any(dt$lat_cell != floor((dt$decimalLatitude + 90) / 0.01))) {
+  stop("Invalid coordinates or 0.01-degree cell indices.")
+}
+
+# Check the fixed species traits against the reviewed master.
+normalise_traits <- function(d) {
+  d[, TCI := tolower(trimws(as.character(TCI)))]
+  d[, TCI_score := suppressWarnings(as.numeric(as.character(TCI_score)))]
+  binary <- tolower(trimws(as.character(d$Ornamented)))
+  if (!nrow(d) || any(!d$Group %in% groups) ||
+      anyNA(d$Accepted_name) || any(!nzchar(trimws(d$Accepted_name))) ||
+      anyNA(d$AphiaID) || any(!d$TCI %in% names(tci_mapping)) ||
+      anyNA(d$TCI_score) || any(d$TCI_score != unname(tci_mapping[d$TCI])) ||
+      any(!binary %in% c("0", "1", "false", "true"))) {
+    stop("Missing species identity or invalid trait codes in script 04 data.")
+  }
+  d[, Binary_Trait := as.integer(binary %in% c("1", "true"))]
+  if (any(d$Binary_Trait != as.integer(d$TCI_score > 0))) {
+    stop("Binary ornamentation disagrees with TCI.")
+  }
+  d
+}
+dt <- normalise_traits(dt)
+eligible <- normalise_traits(copy(master[Ecology_join_result == "Eligible_for_05"]))
+sp <- unique(dt[, .(Group, Accepted_name, AphiaID, TCI, TCI_score, Binary_Trait)])
+reference <- eligible[, names(sp), with = FALSE]
+if (!setequal(sp$Group, groups) || anyDuplicated(sp, by = c("Group", "Accepted_name")) ||
+    anyDuplicated(sp$AphiaID) || anyDuplicated(reference, by = c("Group", "Accepted_name")) ||
+    anyDuplicated(reference$AphiaID) || nrow(sp) != nrow(reference)) {
+  stop("Missing species or conflicting trait assignments.")
+}
+setorder(sp, Group, Accepted_name)
+setorder(reference, Group, Accepted_name)
+if (!all(vapply(names(sp), function(field) {
+  identical(as.character(sp[[field]]), as.character(reference[[field]]))
+}, logical(1)))) {
+  stop("Species or traits differ between the two script 04 outputs.")
+}
+counts <- dt[, .(n_occurrences = .N), by = .(Group, Accepted_name)]
+expected <- eligible[, .(Group, Accepted_name, n_occurrences)]
+setorder(counts, Group, Accepted_name)
+setorder(expected, Group, Accepted_name)
+if (!identical(as.numeric(counts$n_occurrences), as.numeric(expected$n_occurrences))) {
+  stop("Occurrence counts do not match the species master.")
+}
+
+# Assign H3 cells before removing repeated species records within each cell.
+locations <- as.matrix(dt[, .(decimalLongitude, decimalLatitude)])
+dt[, h3 := as.character(h3jsr::point_to_cell(locations, res = H3_RESOLUTION))]
+if (anyNA(dt$h3) || any(!nzchar(dt$h3))) stop("H3 assignment failed.")
+hex_species <- unique(dt[, .(h3, Group, Accepted_name, Binary_Trait, TCI_score)])
+hex_stats <- hex_species[, .(
+  n_species = .N,
+  n_ornamented_species = sum(Binary_Trait),
+  proportion_ornamented = mean(Binary_Trait),
+  mean_TCI_species = mean(TCI_score)
+), by = .(h3, Group)]
+
+# A 0.01-degree cell can cross an H3 boundary. These counts are per H3 cell.
+hex_cells <- unique(dt[, .(h3, Group, Accepted_name, lon_cell, lat_cell)])
+cell_counts <- hex_cells[, .(n_species_cells = .N), by = .(h3, Group)]
+hex_stats <- merge(hex_stats, cell_counts, by = c("h3", "Group"))
+# Retain the legacy QC fields for compatibility with the saved RDS.
+# Plot proportion_ornamented, not prevalence_for_map.
+hex_stats[, `:=`(
+  meets_richness_threshold = n_species >= QC_RICHNESS_THRESHOLD,
+  prevalence_for_map = fifelse(n_species >= QC_RICHNESS_THRESHOLD,
+                               proportion_ornamented, NA_real_)
+)]
+if (anyDuplicated(hex_stats, by = c("h3", "Group")) ||
+    any(hex_stats$n_species < 1L | hex_stats$n_ornamented_species > hex_stats$n_species) ||
+    any(hex_stats$n_species_cells < hex_stats$n_species) ||
+    sum(hex_stats$n_species) != nrow(hex_species) ||
+    uniqueN(hex_species[, .(Group, Accepted_name)]) != nrow(sp)) {
+  stop("H3 species counts do not match the occurrence data.")
+}
+
+# Check how much coverage is lost at different minimum species counts.
+# A shared cell must meet the same threshold in both groups.
+occupied <- setNames(lapply(groups, function(g) hex_stats[Group == g, h3]), groups)
+shared_occupied <- Reduce(intersect, occupied)
+qc <- rbindlist(lapply(thresholds, function(k) {
+  supported <- setNames(lapply(groups, function(g) {
+    hex_stats[Group == g & n_species >= k, h3]
+  }), groups)
+  shared <- Reduce(intersect, supported)
+  union_supported <- Reduce(union, supported)
+  rbindlist(lapply(groups, function(g) {
+    h <- hex_stats[Group == g]
+    n_supported <- length(supported[[g]])
+    n_occupied <- length(occupied[[g]])
+    data.table(
+      H3_resolution = H3_RESOLUTION,
+      minimum_species = k,
+      reference_threshold = k == QC_RICHNESS_THRESHOLD,
+      Scope = "Ecology_matched",
+      Group = g,
+      n_hexagons_occupied = n_occupied,
+      n_hexagons_supported = n_supported,
+      n_hexagons_below_threshold = n_occupied - n_supported,
+      fraction_occupied_supported = n_supported / n_occupied,
+      median_species_per_occupied_hex = as.numeric(median(h$n_species)),
+      median_species_per_supported_hex = if (n_supported) as.numeric(median(h[n_species >= k, n_species])) else NA_real_,
+      n_species_pool = sp[Group == g, .N],
+      n_species_in_supported_hex = hex_species[Group == g & h3 %in% supported[[g]], uniqueN(Accepted_name)],
+      n_species_in_shared_supported_hex = hex_species[Group == g & h3 %in% shared, uniqueN(Accepted_name)],
+      n_hexagons_shared_occupied = length(shared_occupied),
+      n_hexagons_shared_supported = length(shared),
+      n_hexagons_supported_union = length(union_supported),
+      fraction_supported_hex_shared = if (n_supported) length(shared) / n_supported else NA_real_
+    )
+  }))
+}))
+message("06 | Ecology-matched H3 coverage (before environmental screening):")
+print(qc[, .(Group, minimum_species, n_hexagons_occupied,
+             n_hexagons_supported, n_hexagons_shared_supported)], nrows = Inf)
+
+# Use the same K90 and WoRMS selection before ecological matching.
+# The TCI letters in Species_master also cover some species outside TCI_review_80.
+pre_fields <- c("Group", "species_std", "Accepted_name", "AphiaID", "TCI",
+                "TCI_score", "Ornamented", "n_occurrences", "WoRMS_check_result",
+                "Master_Clade_conflict", "Master_AphiaID_conflict")
+if (!all(pre_fields %in% names(master))) stop("Missing fields in the accepted species master.")
+pre <- copy(master[, ..pre_fields])
+if (anyNA(pre$WoRMS_check_result) || any(pre$WoRMS_check_result != "Accepted_exact") ||
+    anyNA(pre$Group) || any(!pre$Group %in% groups) ||
+    anyNA(pre$species_std) || anyNA(pre$Accepted_name) || anyNA(pre$AphiaID) ||
+    anyDuplicated(pre, by = c("Group", "species_std")) ||
+    anyDuplicated(pre, by = c("Group", "Accepted_name")) || anyDuplicated(pre$AphiaID)) {
+  stop("The pre-ecology species master has invalid or repeated identities.")
+}
+pre[, TCI := tolower(trimws(as.character(TCI)))]
+pre[, mapped_score := as.numeric(tci_mapping[TCI])]
+pre[, reviewed_score := suppressWarnings(as.numeric(as.character(TCI_score)))]
+pre_binary <- tolower(trimws(as.character(pre$Ornamented)))
+pre[, reported_binary := fifelse(pre_binary %in% c("1", "true"), 1L,
+                         fifelse(pre_binary %in% c("0", "false"), 0L, NA_integer_))]
+pre[, identity_ok := !is.na(Master_Clade_conflict) & !Master_Clade_conflict &
+                     !is.na(Master_AphiaID_conflict) & !Master_AphiaID_conflict]
+# Never treat missing TCI as smooth. Keep scores derived from valid letters only.
+pre[, code_ok := !is.na(mapped_score) & identity_ok &
+      (is.na(TCI_score) | (!is.na(reviewed_score) & reviewed_score == mapped_score)) &
+      ((is.na(pre_binary) | !nzchar(pre_binary)) |
+       (!is.na(reported_binary) & reported_binary == as.integer(mapped_score > 0)))]
+pre[, Binary_Trait := fifelse(code_ok, as.integer(mapped_score > 0), NA_integer_)]
+pre[, mapped_score := fifelse(code_ok, mapped_score, NA_real_)]
+pre_check <- merge(sp, pre[, .(Group, Accepted_name, AphiaID, code_ok,
+                              pre_binary = Binary_Trait, pre_score = mapped_score)],
+                   by = c("Group", "Accepted_name", "AphiaID"), all.x = TRUE)
+if (nrow(pre_check) != nrow(sp) || anyNA(pre_check$code_ok) ||
+    any(!pre_check$code_ok) || any(pre_check$Binary_Trait != pre_check$pre_binary) ||
+    any(pre_check$TCI_score != pre_check$pre_score)) {
+  stop("The matched traits are not a consistent subset of the pre-ecology traits.")
+}
+pre_pool <- pre[, .(n_accepted = .N, n_with_TCI = sum(code_ok),
+                   n_without_usable_TCI = sum(!code_ok)), by = Group]
+setorder(pre_pool, Group)
+message("06 | Pre-ecology species pool (accepted names):")
+print(pre_pool)
+if (any(pre_pool$n_without_usable_TCI > 0L)) {
+  message("06 | Species without usable TCI are excluded from prevalence denominators.")
+}
+
+# Recover occurrences of accepted taxa from the cleaned data, before ecology filtering.
+clean <- as.data.table(readRDS(clean_file))
+clean_fields <- c("Group", "species_std", "decimalLongitude", "decimalLatitude")
+if (!all(clean_fields %in% names(clean))) stop("Missing fields in script 03 data.")
+pre_occ <- merge(clean[, ..clean_fields],
+                 pre[, .(Group, species_std, Accepted_name, Binary_Trait)],
+                 by = c("Group", "species_std"), sort = FALSE)
+rm(clean)
+pre_counts <- pre_occ[, .(observed = .N), by = .(Group, species_std)]
+pre_counts <- merge(pre[, .(Group, species_std, n_occurrences)], pre_counts,
+                    by = c("Group", "species_std"), all.x = TRUE)
+if (anyNA(pre_counts$observed) || anyNA(pre_counts$n_occurrences) ||
+    any(pre_counts$observed != pre_counts$n_occurrences) ||
+    any(!is.finite(pre_occ$decimalLongitude) | !is.finite(pre_occ$decimalLatitude)) ||
+    any(abs(pre_occ$decimalLongitude) > 180 | abs(pre_occ$decimalLatitude) > 90)) {
+  stop("Pre-ecology occurrences do not match script 04 counts or coordinates.")
+}
+# Assign each distinct location once, then count each species once per H3 cell.
+pre_occ <- unique(pre_occ)
+pre_locations <- unique(pre_occ[, .(decimalLongitude, decimalLatitude)])
+pre_locations[, h3 := as.character(h3jsr::point_to_cell(
+  as.matrix(pre_locations[, .(decimalLongitude, decimalLatitude)]), res = H3_RESOLUTION))]
+if (anyNA(pre_locations$h3) || any(!nzchar(pre_locations$h3))) stop("Pre-ecology H3 assignment failed.")
+pre_occ <- merge(pre_occ, pre_locations, by = c("decimalLongitude", "decimalLatitude"), sort = FALSE)
+pre_hex_species <- unique(pre_occ[, .(h3, Group, Accepted_name, Binary_Trait)])
+rm(pre_occ, pre_locations)
+if (anyDuplicated(pre_hex_species, by = c("h3", "Group", "Accepted_name"))) {
+  stop("Conflicting pre-ecology H3 traits.")
+}
+matched_keys <- unique(hex_species[, .(h3, Group, Accepted_name, Binary_Trait)])
+if (nrow(matched_keys[!pre_hex_species, on = .(h3, Group, Accepted_name, Binary_Trait)])) {
+  stop("Some matched species-cell records are missing from the pre-ecology data.")
+}
+pre_stats <- pre_hex_species[, .(
+  n_species_accepted = .N,
+  n_species = sum(!is.na(Binary_Trait)),
+  n_ornamented_species = sum(Binary_Trait, na.rm = TRUE)
+), by = .(h3, Group)]
+pre_stats[, `:=`(n_species_without_usable_TCI = n_species_accepted - n_species,
+                fraction_species_with_TCI = n_species / n_species_accepted,
+                proportion_ornamented = fifelse(n_species > 0L,
+                                  n_ornamented_species / n_species, NA_real_))]
+setorder(pre_stats, h3, Group)
+attr(pre_stats, "spatial_summary_metadata") <- list(
+  H3_resolution = H3_RESOLUTION, weighting = "one_species_per_H3_clade",
+  stage = "K90_WoRMS_before_ecology", trait_source = "Species_master_TCI",
+  screening_metadata = meta, species_pool = as.data.frame(pre_pool))
+
+# Report coverage of the trait-coded pool without changing the matched-data audit.
+message("06 | Pre-ecology H3 coverage:")
+print(pre_stats[, .(n_hexagons_occupied = .N,
+                    n_hexagons_with_TCI = sum(n_species > 0L),
+                    n_hexagons_displayed = sum(n_species >= MAP_MIN_SPECIES)), by = Group])
+
+# Keep the original summary format for later plotting.
+attr(hex_stats, "spatial_summary_metadata") <- list(
+  H3_resolution = H3_RESOLUTION,
+  minimum_species = QC_RICHNESS_THRESHOLD,
+  weighting = "one_species_per_H3_clade"
+)
+# Check both snapshots before writing either one.
+check_snapshot <- function(value, path) {
+  if (!file.exists(path)) return(invisible(NULL))
+  old <- readRDS(path)
+  same <- is.data.frame(old) && identical(names(old), names(value)) &&
+    nrow(old) == nrow(value) &&
+    identical(attr(old, "spatial_summary_metadata"),
+              attr(value, "spatial_summary_metadata")) &&
+    all(vapply(names(value), function(field) {
+      identical(old[[field]], value[[field]])
+    }, logical(1)))
+  if (!same) stop("Existing H3 summary differs. Review before rebuilding: ", path)
+  message("06 | Existing H3 summary retained: ", path)
+}
+save_snapshot <- function(value, path) {
+  if (file.exists(path)) return(invisible(NULL))
+  dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+  temporary <- tempfile(pattern = ".h3_", tmpdir = dirname(path), fileext = ".rds")
+  on.exit(unlink(temporary), add = TRUE)
+  saveRDS(value, temporary)
+  if (file.exists(path) || !file.rename(temporary, path)) {
+    stop("Could not save H3 summary without replacing an existing file: ", path)
+  }
+  message("06 | H3 summary saved: ", path)
+}
+check_snapshot(hex_stats, h3_file)
+check_snapshot(pre_stats, pre_h3_file)
+save_snapshot(hex_stats, h3_file)
+save_snapshot(pre_stats, pre_h3_file)
+dir.create(dirname(qc_file), recursive = TRUE, showWarnings = FALSE)
+fwrite(qc, qc_file, na = "")
+message("06 | Spatial coverage audit: ", qc_file)
+
+# Diagnostic map only. No environmental grid or model is read here.
+if (SAVE_PREVIEW_MAP) {
+  # Use lowercase panel labels and the same scale in all panels.
+  panel_labels <- c("a  Bivalvia: before ecology", "b  Brachiopoda: before ecology",
+                    "c  Bivalvia: ecology matched", "d  Brachiopoda: ecology matched")
+  plot_data <- rbindlist(list(
+    pre_stats[, .(h3, Group, n_species, proportion_ornamented, stage = "Before")],
+    hex_stats[, .(h3, Group, n_species, proportion_ornamented, stage = "Matched")]
+  ))
+  # Map recorded proportions, including cells with only one species.
+  plot_data <- plot_data[n_species >= MAP_MIN_SPECIES & is.finite(proportion_ornamented)]
+  if (!nrow(plot_data)) stop("No H3 cells meet the map threshold.")
+  if (any(plot_data$proportion_ornamented < 0 | plot_data$proportion_ornamented > 1)) {
+    stop("Invalid H3 ornamentation proportion.")
+  }
+  plot_data[, Panel := factor(panel_labels[match(Group, groups) +
+                                  ifelse(stage == "Matched", 2L, 0L)], levels = panel_labels)]
+  if (anyNA(plot_data$Panel)) stop("Unknown map panel.")
+  h3_ids <- unique(plot_data$h3)
+  hex_geometry <- h3jsr::cell_to_polygon(h3_ids, simple = TRUE)
+  hex_polygons <- sf::st_sf(h3 = h3_ids, geometry = hex_geometry)
+  plot_sf <- merge(hex_polygons, plot_data, by = "h3")
+  if (!inherits(plot_sf, "sf") || nrow(plot_sf) != nrow(plot_data)) stop("H3 polygon join failed.")
+  # Report the richness behind the mapped proportions in each panel.
+  panel_qc <- plot_data[, .(
+    n_hexagons = .N,
+    n_one_species = sum(n_species == 1L),
+    n_two_species = sum(n_species == 2L),
+    n_three_species = sum(n_species == 3L),
+    n_four_species = sum(n_species == 4L),
+    n_at_least_five = sum(n_species >= 5L),
+    fraction_below_five = mean(n_species < 5L),
+    median_species_per_hex = as.numeric(median(n_species))
+  ), by = Panel][order(Panel)]
+  message("06 | Richness of displayed H3 cells by panel:")
+  print(panel_qc)
+  world <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf")
+  p <- ggplot2::ggplot() +
+    ggplot2::geom_sf(data = world, fill = "grey93", colour = "grey80", linewidth = 0.13) +
+    ggplot2::geom_sf(data = plot_sf, ggplot2::aes(fill = proportion_ornamented), colour = NA) +
+    ggplot2::facet_wrap(~ Panel, ncol = 2, drop = FALSE) +
+    ggplot2::coord_sf(xlim = c(-32, 38), ylim = c(8, 70), expand = FALSE) +
+    ggplot2::scale_fill_viridis_c(
+      option = "viridis", limits = c(0, 1), breaks = seq(0, 1, 0.25),
+      na.value = "transparent", labels = function(x) paste0(round(x * 100), "%"),
+      name = "Ornamented species"
+    ) +
+    ggplot2::labs(x = "Longitude", y = "Latitude", caption = paste0(
+      "a, b: K90/WoRMS taxa with usable TCI codes before ecological matching.\n",
+      "c, d: Ecologically matched taxa before environmental or depth screening.\n",
+      "H3 resolution ", H3_RESOLUTION, "; all trait-coded occupied cells. Proportions use recorded species."
+    )) +
+    ggplot2::theme_bw(base_size = 11, base_family = "sans") +
+    ggplot2::theme(panel.grid.major = ggplot2::element_line(colour = "grey92", linewidth = 0.2),
+                   strip.background = ggplot2::element_blank(),
+                   strip.text = ggplot2::element_text(face = "bold", size = 11, hjust = 0),
+                   legend.position = "bottom",
+                   plot.caption = ggplot2::element_text(hjust = 0, size = 9))
+  dir.create(dirname(figure_file), recursive = TRUE, showWarnings = FALSE)
+  ggplot2::ggsave(figure_file, p, width = 11, height = 10.5, dpi = 350, bg = "white")
+  message("06 | Diagnostic map (not the primary analysis): ", figure_file)
+} else {
+  message("06 | Preview disabled; any existing preview was not updated.")
+}
+message("06 | Completed. Use 09 for the final primary maps.")
