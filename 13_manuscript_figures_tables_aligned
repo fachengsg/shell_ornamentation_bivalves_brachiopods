@@ -1,0 +1,537 @@
+# 13 | Manuscript figures and tables
+# Run after the final versions of 01–12. Do not refit models here.
+# Figure 1 is drawn separately. Existing analysis outputs are read-only.
+# Publication revision: cross-clade composition, scale dependence and species influence.
+main <- function() {
+  packages <- c("data.table", "ggplot2", "patchwork", "sf", "h3jsr", "rnaturalearth", "scales")
+  missing <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
+  if (length(missing)) stop("Missing packages: ", paste(missing, collapse = ", "))
+  suppressPackageStartupMessages({library(data.table); library(ggplot2); library(patchwork)})
+  GROUPS <- c("Bivalvia", "Brachiopoda")
+  PAL <- c(Bivalvia = "#237A4B", Brachiopoda = "#8753A1", Difference = "#444444")
+  LT <- c(Bivalvia = "solid", Brachiopoda = "dashed")
+  ENV <- c("SFT", "SST", "Depth", "Salinity", "Chlorophyll", "Distance_to_coast_km", "Latitude")
+  LAB <- setNames(c("Seafloor temperature (°C)", "Sea-surface temperature (°C)", "Depth (m)",
+    "Bottom salinity", "Surface chlorophyll-a (mg/m³)", "Distance to coast (km)", "Latitude (°N)"), ENV)
+  LOG <- c("Depth", "Chlorophyll", "Distance_to_coast_km")
+  CORE <- c("SFT", "Depth")
+  RES <- 4L
+  OUT <- "outputs/manuscript"
+  files <- c(master="outputs/04_validated_species_master.rds", cells="outputs/05_matched_species_cells.rds",
+    d08="outputs/08_species_environment_models.rds", d09="outputs/09_descriptive_ornamentation.rds",
+    d10="outputs/10_spatial_residual_diagnostics.rds", d11="outputs/11_environmental_contributions.rds",
+    d12="outputs/12_cross_clade_scale_synthesis.rds", audit="outputs/tables/04_screening_audit.csv",
+    coverage="outputs/tables/04_K90_coverage_qc.csv", queries="outputs/tables/02_obis_query_audit.csv")
+  if (!all(file.exists(files))) stop("Missing inputs: ", paste(files[!file.exists(files)], collapse=", "))
+  direct <- tools::md5sum(unname(files))
+  d <- lapply(files[1:7], readRDS)
+  b8 <- d$d08; b9 <- d$d09; b10 <- d$d10; b11 <- d$d11; b12 <- d$d12
+  bundles <- d[3:7]
+  inputs <- unique(c(unname(files), unlist(lapply(bundles, function(x) names(x$input_md5)), use.names=FALSE)))
+  if (!all(file.exists(inputs))) stop("Missing upstream files; restore the fixed project data.")
+  hashes <- tools::md5sum(inputs)
+  if (!identical(hashes[unname(files)], direct)) stop("An input changed while reading.")
+  for (b in bundles) {
+    if (!length(b$input_md5) || !identical(hashes[names(b$input_md5)], b$input_md5) ||
+        !identical(b$source_md5, b8$source_md5)) stop("Stale analysis result; rerun the affected scripts in order.")
+  }
+  if (!identical(vapply(bundles[-1], function(b) b$schema_version, character(1)),
+                 c(d09="09.1",d10="10.1",d11="11.1",d12="12.1")) ||
+      !identical(b9$environmental_filter$require_SST,FALSE) || b9$primary_resolution!=RES ||
+      b9$primary_depth_limit_m!=1000 || is.null(b12$domain_check) || is.null(b12$tci_0_1_summary) ||
+      is.null(b11$core_summary) || !"n_family_draws" %in% names(b10$tests)) stop("Run the final revised versions of 08–12 first.")
+  if (!identical(as.character(packageVersion("h3jsr")),unname(b9$package_versions["h3jsr"])))
+    stop("Use the same h3jsr version as 09.")
+  dt <- function(x) copy(as.data.table(x))
+  need <- function(x, cols) if (!all(cols %in% names(x))) stop("Missing fields: ",paste(setdiff(cols,names(x)),collapse=", "))
+  near <- function(x,y) isTRUE(all.equal(as.numeric(x),as.numeric(y),tolerance=1e-9))
+  sp <- dt(b8$species_environment); sp[, Group:=as.character(Group)]
+  master <- dt(d$master)[Ecology_join_result=="Eligible_for_05"]
+  cells <- dt(d$cells); cells[,Group:=as.character(Group)]
+  h <- b9$results[[as.character(RES)]]; a <- dt(h$assemblages)
+  a[,Group:=as.character(Group)]
+  cvg <- dt(b9$coverage); tests <- dt(b10$tests); primary <- tests[Resolution==RES & Min_species==1L]
+  occ <- dt(b12$species_occupancy); shift <- dt(b12$occupancy_shift)
+  core <- dt(b11$core_summary); ev <- dt(b12$cross_scale_evidence)
+  audit <- fread(files[["audit"]]); screen <- fread(files[["coverage"]]); queries <- fread(files[["queries"]])
+  sa <- dt(b8$species_audit); sa[,Group:=as.character(Group)]
+  stopifnot(nrow(master)==78L,nrow(sp)==64L,nrow(cells)==34509L,sum(cells$n_occurrences)==107758L,
+    sum(sp$n_cells)==30194L,sum(sp$n_occurrences)==89917L,nrow(a)==1522L,nrow(primary)==14L,
+    identical(as.integer(table(factor(sp$Group,levels=GROUPS))),c(33L,31L)),
+    identical(as.integer(table(factor(a$Group,levels=GROUPS))),c(1199L,323L)))
+  keys <- c("Group","Accepted_name")
+  tr <- dt(b9$species_traits); tr[,Group:=as.character(Group)]
+  trait_keys <- c(keys,"Binary_Trait","TCI_score","Family")
+  if (!fsetequal(sp[,..trait_keys],tr[,..trait_keys]) || anyDuplicated(sp,by=keys) ||
+      !fsetequal(master[,..keys],sa[,..keys]) || !fsetequal(sp[,..keys],sa[status=="Included",..keys])) stop("Species keys differ.")
+  for (g in GROUPS) {
+    m <- h$incidence_matrices[[g]]; z <- a[Group==g][match(rownames(m),h3)]
+    t <- sp[Group==g][match(colnames(m),Accepted_name),Binary_Trait]
+    if (anyNA(z$h3)||anyNA(t)||!near(rowSums(m),z$n_species)||!near(drop(m%*%t),z$n_ornamented)) stop("H3 matrix mismatch.")
+  }
+  # Check the master traits against the exact analysis species and cells.
+  mcheck <- merge(master[,.(Group,Accepted_name,AphiaID,Family,TCI_score)],
+    unique(cells[,.(Group,Accepted_name,AphiaID,Family,TCI_score)]),by=keys,suffixes=c("_master","_cells"))
+  if(nrow(mcheck)!=78L || !near(mcheck$AphiaID_master,mcheck$AphiaID_cells) ||
+     !near(mcheck$TCI_score_master,mcheck$TCI_score_cells) ||
+     !identical(as.character(mcheck$Family_master),as.character(mcheck$Family_cells))) stop("Master traits differ from 05.")
+  # Plot style and readable log1p axes (values are shown in original units).
+  theme_set(theme_classic(base_size=10,base_family="sans") + theme(legend.position="bottom",
+    plot.title=element_text(face="bold",size=10),plot.tag=element_text(face="bold",size=12),
+    strip.background=element_blank(),strip.text=element_text(face="bold"),
+    axis.title=element_text(size=10),axis.text=element_text(size=9),legend.title=element_text(size=9),
+    legend.text=element_text(size=9),plot.margin=margin(5,7,5,7)))
+  col <- function() scale_colour_manual(values=PAL,breaks=GROUPS,name=NULL)
+  fill <- function() scale_fill_manual(values=PAL,breaks=GROUPS,name=NULL)
+  line <- function() scale_linetype_manual(values=LT,name=NULL)
+  pct <- function(x) paste0(round(100*x),"%")
+  prop <- function() scale_y_continuous(breaks=seq(0,1,.25),labels=pct,limits=c(0,1),expand=expansion(mult=.04))
+  depth_ticks <- c(0,5,20,100,500,1000)
+  log_ticks <- function(v) switch(v,Depth=depth_ticks,Chlorophyll=c(0,.1,.5,1,2,5,10),Distance_to_coast_km=c(0,1,5,20,100,500,1000))
+  x_scale <- function(v,limits=NULL) if(v %in% LOG) scale_x_continuous(limits=limits,breaks=log1p(log_ticks(v)),labels=as.character(log_ticks(v))) else scale_x_continuous(limits=limits)
+  x_trans <- function(x,v) if(v %in% LOG) log1p(x) else x
+  x_lab <- function(v) paste0(LAB[[v]],if(v %in% LOG) " (log1p scale)" else "")
+  tag <- function(p,t) p+labs(tag=t)
+  # Figure 2. Use the primary H3 polygons, not the preliminary maps from 06.
+  ids <- sort(unique(a$h3)); geom <- sf::st_sf(h3=ids,geometry=h3jsr::cell_to_polygon(ids,simple=TRUE))
+  amap <- merge(geom,a[,.(h3,Group,proportion_ornamented)],by="h3")
+  if(nrow(amap)!=nrow(a)) stop("H3 polygon join failed.")
+  land <- rnaturalearth::ne_countries(scale="medium",returnclass="sf")
+  map_panel <- function(g,t) tag(ggplot()+geom_sf(data=land,fill="grey94",colour="grey78",linewidth=.13)+
+    geom_sf(data=amap[amap$Group==g,],aes(fill=proportion_ornamented),colour=NA)+
+    scale_fill_viridis_c(name="Ornamented species (%)",limits=c(0,1),breaks=seq(0,1,.25),labels=pct)+
+    coord_sf(crs=sf::st_crs(4326),xlim=c(-32,38),ylim=c(8,70),expand=FALSE)+
+    labs(title=sprintf("%s (n = %s H3 cells)",g,format(sum(a$Group==g),big.mark=",")),x=NULL,y=NULL)+
+    theme(panel.grid.major=element_line(colour="grey92",linewidth=.25),legend.key.width=grid::unit(1.4,"cm")),t)
+  pmap <- (map_panel(GROUPS[1],"a")+map_panel(GROUPS[2],"b"))+plot_layout(guides="collect") & theme(legend.position="bottom")
+  prev <- dt(b12$prevalence)[Unit=="Unique species" | Min_species==1L]
+  pv <- prev[Unit!="Unique species"]; pv[,Scale:=paste("H3",Resolution)]
+  bas <- prev[Unit=="Unique species"]
+  pv <- rbindlist(list(pv[,.(Group,Unit,Scale,prevalence)],bas[,.(Group,Unit="Equal H3",Scale="Species",prevalence)],
+    bas[,.(Group,Unit="Species-H3 incidence",Scale="Species",prevalence)]))
+  pv[,Scale:=factor(Scale,levels=c("Species","H3 3","H3 4","H3 5"))]
+  pprev <- tag(ggplot(pv,aes(Scale,prevalence,colour=Group,linetype=Unit,shape=Unit,group=interaction(Group,Unit)))+
+    geom_line(linewidth=.7)+geom_point(size=2.3)+col()+prop()+
+    scale_linetype_manual(values=c("Equal H3"="solid","Species-H3 incidence"="dashed"),name="Spatial weighting")+
+    scale_shape_manual(values=c("Equal H3"=16,"Species-H3 incidence"=1),name="Spatial weighting")+
+    guides(colour=guide_legend(order=1,override.aes=list(linetype=0,shape=16)),
+      linetype=guide_legend(order=2),
+      shape=guide_legend(order=2))+
+    scale_x_discrete(labels=c("Species"="Unique\nspecies","H3 3"="H3 res. 3","H3 4"="H3 res. 4","H3 5"="H3 res. 5"))+
+    labs(x=NULL,y="Ornamented species")+theme(legend.box="vertical"),"c")
+  oo <- occ[Resolution==RES]; oo[,Trait:=factor(Binary_Trait,levels=0:1,labels=c("Non-ornamented","Ornamented"))]
+  # Arithmetic means on the count scale, displayed on the log axis.
+  om <- oo[,.(mean_H3=mean(n_H3_occupied)),by=.(Group,Trait)]
+  pocc <- tag(ggplot(oo,aes(Trait,log10(n_H3_occupied),colour=Group))+
+    geom_boxplot(width=.48,outlier.shape=NA,show.legend=FALSE)+
+    geom_point(position=position_jitter(width=.12,height=0,seed=20261027L),size=1.8,alpha=.75,show.legend=FALSE)+
+    geom_point(data=om,aes(Trait,log10(mean_H3)),inherit.aes=FALSE,shape=23,fill="white",colour="black",size=2.6,stroke=.7)+
+    facet_wrap(~Group,nrow=1)+col()+scale_y_continuous(breaks=0:3,labels=c("1","10","100","1,000"))+
+    labs(x=NULL,y="Recorded H3 cells per species (log10 scale)")+theme(axis.text.x=element_text(angle=22,hjust=1)),"d")
+  fig2 <- wrap_plots(pmap,pprev+pocc,ncol=1,heights=c(1.35,1))
+  # Figure 3. Use the saved conditional predictions and descriptive bin means.
+  pred <- dt(b8$predictions); if(!nrow(pred)) stop("No shared-support predictions in 08.")
+  bin <- dt(b9$bin_summary)[Resolution==RES & Min_species==1L & plotted==TRUE]
+  paired_xlim <- function(v) range(x_trans(c(sp[[v]],a[[v]]),v),na.rm=TRUE)
+  aligned_y <- function() scale_y_continuous(breaks=seq(0,1,.25),labels=pct,expand=expansion(mult=0))
+  aligned_coord <- function() coord_cartesian(ylim=c(-.04,1.04))
+  species_panel <- function(v,t) {
+    pp <- pred[as.character(Predictor)==LAB[[v]]]; if(!nrow(pp)) stop("Missing prediction: ",v)
+    pp[,xx:=x_trans(x,v)]; z <- copy(sp); z[,xx:=x_trans(get(v),v)]
+    tag(ggplot()+geom_ribbon(data=pp,aes(xx,ymin=lower,ymax=upper,fill=Group,group=interaction(Group,segment)),alpha=.16,show.legend=FALSE)+
+      geom_line(data=pp,aes(xx,estimate,colour=Group,linetype=Group,group=interaction(Group,segment)),linewidth=.85)+
+      geom_point(data=z,aes(xx,Binary_Trait,colour=Group),position=position_jitter(width=0,height=.012,seed=1L),size=1.8,alpha=.65,show.legend=FALSE)+
+      col()+fill()+line()+aligned_y()+aligned_coord()+
+      x_scale(v,paired_xlim(v))+labs(x=x_lab(v),y="Probability of ornamentation",title="Species: conditional GLM"),t)
+  }
+  assemblage_panel <- function(v,t,show_title=TRUE,x_limits=NULL) {
+    z <- copy(a); z[,xx:=x_trans(get(v),v)]; z <- z[is.finite(xx)]
+    bb <- copy(bin[Variable==v]); setorder(bb,Group,bin); bb[,run:=cumsum(c(TRUE,diff(bin)!=1L)),by=Group]
+    tag(ggplot(z,aes(xx,proportion_ornamented,colour=Group))+
+      geom_point(aes(size=n_species),alpha=.18,show.legend=c(size=TRUE,colour=FALSE))+
+      geom_line(data=bb,aes(x,cell_mean,colour=Group,linetype=Group,group=interaction(Group,run)),inherit.aes=FALSE,linewidth=.85)+
+      geom_point(data=bb,aes(x,cell_mean,colour=Group),inherit.aes=FALSE,size=1.8,show.legend=FALSE)+
+      col()+line()+aligned_y()+aligned_coord()+x_scale(v,x_limits)+scale_size_continuous(name="Recorded species",range=c(.65,2.5),breaks=c(1,3,5,10),limits=c(1,max(a$n_species)))+
+      labs(x=x_lab(v),y="Ornamented species",title=if(show_title) "H3: marginal bin means" else NULL),t)
+  }
+  # Identical x limits for corresponding species and H3 panels.
+  fig3 <- wrap_plots(species_panel("SFT","a"),species_panel("Depth","b"),
+    assemblage_panel("SFT","c",x_limits=paired_xlim("SFT")),
+    assemblage_panel("Depth","d",x_limits=paired_xlim("Depth")),ncol=2,guides="collect") & theme(legend.position="bottom")
+  # Figure 4. Species contributions, null tests and prediction address distinct questions.
+  inf <- dt(b10$species_influence)[Resolution==RES & Variable %in% CORE]
+  inf[,Group:=as.character(Group)]
+  ik <- c("Group","Variable","Accepted_name")
+  one <- copy(inf[deletion=="Single_species"])
+  if(nrow(one)!=nrow(sp)*length(CORE) || anyDuplicated(one,by=ik) ||
+     nrow(inf[deletion=="Top_3_occupancy"])!=4L) stop("Incomplete core species deletions.")
+  expected <- rbindlist(lapply(CORE,function(v) sp[,.(Group,Variable=v,Accepted_name)]))
+  if(!fsetequal(one[,..ik],expected[,..ik])) stop("Species deletion keys differ from primary species.")
+  # Retain all single deletions and rank only defined same-cell contrasts.
+  one <- merge(one,occ[Resolution==RES,.(Group,Accepted_name,Binary_Trait,n_H3_occupied)],by=keys,all.x=TRUE)
+  if(nrow(one)!=nrow(expected) || anyNA(one$Binary_Trait) || anyNA(one$n_H3_occupied)) stop("Missing deletion trait or occupancy.")
+  if(!near(one$delta_rho_same_cells,one$rho_after-one$rho_before_same_cells) ||
+     !near(one$delta_rho,one$rho_after-one$rho_full)) stop("Deletion contrasts differ from 10.")
+  for(g in GROUPS) for(v in CORE) {
+    z <- one[Group==g & Variable==v]; r <- primary[Group==g & Variable==v]
+    if(nrow(r)!=1L || !near(z$rho_full,rep(r$rho,nrow(z))) ||
+       any(z$n_H3_retained+z$n_H3_lost!=sum(a$Group==g)) ||
+       any(z$n_H3_lost>z$n_H3_occupied)) stop("Deletion support differs from primary data.")
+  }
+  single <- copy(one[is.finite(delta_rho_same_cells)])
+  single[,abs_change:=abs(delta_rho_same_cells)]
+  setorder(single,Group,Variable,-abs_change,Accepted_name)
+  selected <- single[,head(.SD,1L),by=.(Group,Variable)]
+  if(nrow(selected)!=4L) stop("Missing defined single-species contrast.")
+  one[,Selected_max:=FALSE]
+  one[selected,on=ik,Selected_max:=TRUE]
+  one[,Focal_species:=Group=="Bivalvia" & Variable=="SFT" & Accepted_name=="Mytilus edulis"]
+  focal <- one[Focal_species==TRUE]
+  if(nrow(focal)!=1L || !is.finite(focal$delta_rho_same_cells)) stop("Missing focal species contrast.")
+  # Relate single-species influence to recorded occupancy without fitting a new model.
+  influence_plot <- copy(one[is.finite(delta_rho_same_cells)])
+  influence_plot[,`:=`(Variable=factor(Variable,levels=CORE),xx=log10(n_H3_occupied),
+    Trait=factor(Binary_Trait,levels=0:1,labels=c("Non-ornamented","Ornamented")))]
+  extrema <- influence_plot[Selected_max==TRUE]
+  focal_other <- influence_plot[Focal_species==TRUE & Selected_max==FALSE]
+  ordinary <- influence_plot[!Selected_max & !Focal_species]
+  y_max <- max(.05,ceiling(max(abs(influence_plot$delta_rho_same_cells))*10)/10)
+  mid_x <- mean(range(influence_plot$xx))
+  pinf <- tag(ggplot(influence_plot,aes(xx,delta_rho_same_cells,colour=Group,shape=Trait))+
+    geom_hline(yintercept=0,linetype="dashed",colour="grey60")+
+    geom_point(data=ordinary,alpha=.5,size=1.8,show.legend=c(colour=FALSE,shape=TRUE))+
+    geom_point(data=extrema,size=3,stroke=1,show.legend=FALSE)+
+    geom_point(data=focal_other,size=3,stroke=1,show.legend=FALSE)+
+    geom_text(data=extrema,aes(label=Accepted_name,hjust=ifelse(xx>mid_x,1.03,-.03),
+      vjust=ifelse(Group=="Bivalvia",-.75,1.45)),fontface="italic",size=2.7,show.legend=FALSE)+
+    geom_text(data=focal_other,aes(label=Accepted_name,hjust=ifelse(xx>mid_x,1.03,-.03)),
+      vjust=1.45,fontface="italic",size=2.7,show.legend=FALSE)+
+    facet_wrap(~Variable,nrow=1)+col()+
+    scale_shape_manual(values=c("Non-ornamented"=1,"Ornamented"=16),name="Ornamentation")+
+    guides(colour="none",shape=guide_legend(order=3,override.aes=list(colour="grey25",alpha=1,size=2.4)))+
+    scale_x_continuous(breaks=0:3,labels=c("1","10","100","1,000"),expand=expansion(mult=.13))+
+    scale_y_continuous(limits=c(-y_max,y_max),expand=expansion(mult=.18))+
+    labs(x="Recorded H3 cells per species (log10 scale)",y="Change in Spearman ρ (same H3)",
+      title="Single-species influence on spatial associations"),"a")
+  nd <- copy(primary); nd[,Variable:=factor(Variable,levels=rev(ENV),labels=rev(unname(LAB[ENV])))]
+  nd[,yy:=as.numeric(Variable)+ifelse(Group==GROUPS[1],-.13,.13)]
+  nd[,supported:=ifelse(is.na(p_max_spatial_Holm),"Not tested",ifelse(p_max_spatial_Holm<=.05,"Supported","Not supported"))]
+  lim <- range(c(nd$rho,nd$species_null_lower,nd$species_null_upper,nd$spatial_null_lower,nd$spatial_null_upper),na.rm=TRUE)
+  lim <- c(-1,1)*min(1,ceiling(max(abs(lim))*10)/10)
+  null_panel <- function(kind,t,title) {
+    z <- copy(nd); z[,`:=`(lo=get(paste0(kind,"_null_lower")),hi=get(paste0(kind,"_null_upper")))]
+    tag(ggplot(z,aes(rho,yy,colour=Group))+
+      geom_vline(xintercept=0,linetype="dashed",colour="grey60")+
+      geom_segment(aes(x=lo,xend=hi,yend=yy),linewidth=.9,alpha=.48)+
+      geom_point(aes(shape=supported),size=2.3)+col()+
+      guides(colour=guide_legend(order=1,override.aes=list(shape=1,alpha=1)),
+        shape=guide_legend(order=2,override.aes=list(colour="grey25",alpha=1)))+
+      scale_shape_manual(values=c(Supported=16,`Not supported`=1,`Not tested`=4),name="Combined test (Holm)")+
+      scale_x_continuous(limits=lim)+scale_y_continuous(breaks=seq_along(ENV),labels=rev(unname(LAB[ENV])))+
+      labs(x="Correlation statistic (observed Spearman ρ)",y=NULL,title=title),t)
+  }
+  cc <- core[Group %in% GROUPS & Scenario %in% c("Species_primary","H3_4_min1")]
+  if(nrow(cc)!=4L || any(cc$status!="Complete")) stop("Incomplete core prediction comparison.")
+  cc[,Scale_label:=factor(Scenario,levels=c("Species_primary","H3_4_min1"),labels=c("Species (family holdout)","H3 (spatial holdout)"))]
+  pgain <- tag(ggplot(cc,aes(Scale_label,delta_logloss,fill=Group))+
+    geom_hline(yintercept=0,colour="grey50")+geom_col(position=position_dodge(width=.7),width=.58)+
+    geom_text(aes(x=Scale_label,y=delta_logloss,group=Group,label=sprintf("%+.3f",delta_logloss),
+      vjust=ifelse(delta_logloss>=0,-.45,1.35)),inherit.aes=FALSE,
+      position=position_dodge(width=.7),size=3,show.legend=FALSE)+
+    scale_y_continuous(expand=expansion(mult=c(.18,.20)))+fill()+guides(fill="none")+
+    labs(x=NULL,y="Held-out log-loss gain",title="Core model vs group-only"),"d")
+  fig4 <- wrap_plots(pinf,null_panel("species","b","Species-label null"),null_panel("spatial","c","Spatial null")+
+    theme(axis.text.y=element_blank(),axis.ticks.y=element_blank()),pgain,
+    design="AA\nBC\nDD",heights=c(1,1.25,.8),guides="collect") & theme(legend.position="bottom")
+  # Figure S1. Richness coverage and sampling at the primary H3 scale.
+  cvg[,Resolution:=factor(Resolution,levels=c(3,4,5),labels=paste("H3 res.",3:5))]
+  ps1a <- tag(ggplot(cvg,aes(Min_species,log1p(n_H3_meeting_threshold),colour=Group,linetype=Group))+
+    geom_line(linewidth=.7)+geom_point(size=2)+facet_wrap(~Resolution)+col()+line()+
+    scale_x_continuous(breaks=c(1,2,3,5,10))+scale_y_continuous(breaks=log1p(c(0,1,10,100,1000,3000)),labels=c(0,1,10,100,1000,3000))+
+    labs(x="Minimum recorded species",y="Retained H3 cells (log1p scale)"),"a")
+  ps1b <- tag(ggplot(a,aes(log10(n_occurrences),n_species,colour=Group))+
+    geom_point(alpha=.25,size=1.4,show.legend=FALSE)+col()+facet_wrap(~Group)+scale_x_continuous(breaks=0:4,labels=c(1,10,100,1000,10000))+
+    labs(x="Occurrence records (log10 scale)",y="Recorded species"),"b")
+  figS1 <- wrap_plots(ps1a,ps1b,ncol=1,guides="collect") & theme(legend.position="bottom")
+  # Figure S2. A small set of prespecified sensitivities, with common effect units.
+  sens_labels <- c(Primary="Primary",Species_verified="Species-verified ecology",TCI_0_1="TCI 0–1",Min_cells_3="At least 3 cells",
+    Native_pixels_min3="At least 3 native pixels",Native_pixel_medians="Native pixel medians",Bias_reduced="Bias-reduced fit",
+    Depth_500m="Depth ≤500 m",Depth_1500m="Depth ≤1500 m",Depth_2000m="Depth ≤2000 m",Common_range_rectangle="Common marginal ranges")
+  eff <- dt(b8$effects); ss <- dt(b8$sensitivity_summary)
+  se <- eff[Model %in% names(sens_labels)]; se[,Model_label:=factor(Model,levels=rev(names(sens_labels)),labels=rev(unname(sens_labels)))]
+  se[,Predictor:=factor(Predictor,levels=c("SFT","logDepth"),labels=c("SFT","Log depth"))]
+  figS2 <- ggplot(se,aes(estimate,Model_label,colour=Group))+
+    geom_vline(xintercept=0,linetype="dashed",colour="grey60")+
+    geom_errorbar(aes(xmin=lower,xmax=upper),orientation="y",position=position_dodge(width=.65),width=.18,linewidth=.4)+
+    geom_point(position=position_dodge(width=.65),size=1.7)+facet_wrap(~Predictor,nrow=1)+
+    scale_colour_manual(values=PAL,name=NULL)+labs(x="Log-odds slope or slope difference (95% CI)",y=NULL)
+  # Figure S3. Full marginal assemblage relationships, including the regional strata.
+  reg <- dt(h$regional_assemblages); reg[,Region:=factor(Region,levels=c("Mediterranean","Atl-North","Atl-South"))]
+  rp <- tag(ggplot(reg,aes(Region,proportion_ornamented,colour=Group))+
+    geom_boxplot(aes(group=interaction(Group,Region)),outlier.shape=NA,position=position_dodge(width=.72),width=.6,show.legend=FALSE)+
+    geom_point(position=position_jitterdodge(jitter.width=.16,dodge.width=.72,seed=1L),alpha=.18,size=1.1,show.legend=FALSE)+
+    col()+prop()+labs(x=NULL,y="Ornamented species")+theme(axis.text.x=element_text(angle=18,hjust=1)),"h")
+  vars <- c("SFT","SST","Depth","Salinity","Chlorophyll","Latitude","Distance_to_coast_km")
+  figS3 <- wrap_plots(c(lapply(seq_along(vars),function(i) assemblage_panel(vars[i],letters[i],FALSE)),list(rp)),ncol=2,guides="collect") & theme(legend.position="bottom")
+  # Figure S4. Paired prevalence, core associations by domain and species influence.
+  ps <- dt(b12$paired_summary)[Resolution==RES & Min_species==1L]
+  scopes <- c("Geographic","Marginal_core_overlap","Shared_H3_before","Shared_0p01")
+  ps[,Pairing:=factor(Scope,levels=rev(scopes),labels=rev(c("Same H3","Marginal SFT and depth overlap","Shared H3, all recorded species","Shared 0.01° cells")))]
+  ps4a <- tag(ggplot(ps,aes(mean_delta,Pairing))+geom_vline(xintercept=0,linetype="dashed",colour="grey55")+
+    geom_point(size=2.4)+geom_text(aes(label=paste0("n = ",n_pairs)),vjust=-.9,size=2.6)+
+    scale_x_continuous(labels=function(x) round(100*x),expand=expansion(mult=c(.18,.16)))+labs(x="Brachiopoda − Bivalvia (percentage points)",y=NULL),"a")
+  domain <- dt(b12$domain_check); if(nrow(domain)!=28L) stop("Missing final domain check.")
+  ds <- c("All_H3_own","Geographic_own","Geographic_pooled","Shared_H3_own","Shared_H3_pooled","Shared_H3_before","Shared_0p01")
+  dl <- c("All H3, own environment","Same H3, own environment","Same H3, pooled environment","Shared H3, own environment","Shared H3, pooled environment","Shared H3, shared environment","Shared cells, restricted species")
+  domain[,Scope_label:=factor(Scope,levels=rev(ds),labels=rev(dl))]
+  domain[,Variable:=factor(Variable,levels=CORE)]
+  ps4b <- tag(ggplot(domain,aes(rho,Scope_label,colour=Group))+
+    geom_vline(xintercept=0,linetype="dashed",colour="grey60")+geom_point(position=position_dodge(width=.5),size=2)+
+    facet_wrap(~Variable)+col()+scale_x_continuous(limits=c(-1,1),breaks=c(-1,-.5,0,.5,1))+labs(x="Spearman correlation",y=NULL),"b")
+  ir <- inf[deletion=="Single_species",.(lo=min(rho_after,na.rm=TRUE),hi=max(rho_after,na.rm=TRUE),rho_full=unique(rho_full)),by=.(Group,Variable)]
+  top <- inf[deletion=="Top_3_occupancy",.(Group,Variable,rho_before_same_cells,rho_after)]
+  ir[,Variable:=factor(Variable,levels=CORE)]; top[,Variable:=factor(Variable,levels=CORE)]
+  ps4c <- tag(ggplot(ir,aes(rho_full,Group,colour=Group))+
+    geom_vline(xintercept=0,linetype="dashed",colour="grey60")+
+    geom_segment(aes(x=lo,xend=hi,yend=Group),linewidth=1,alpha=.5,show.legend=FALSE)+geom_point(size=2.4,show.legend=FALSE)+
+    geom_segment(data=top,aes(x=rho_before_same_cells,xend=rho_after,y=Group,yend=Group),inherit.aes=FALSE,colour="grey35",arrow=grid::arrow(length=grid::unit(1.5,"mm")),linewidth=.55)+
+    geom_point(data=top,aes(rho_after,Group,colour=Group),inherit.aes=FALSE,shape=4,size=2.6,show.legend=FALSE)+
+    facet_wrap(~Variable)+col()+scale_y_discrete(limits=rev(GROUPS))+scale_x_continuous(limits=c(-1,1),breaks=c(-1,-.5,0,.5,1))+
+    labs(x="Spearman correlation (full and deletion scenarios)",y=NULL),"c")
+  figS4 <- wrap_plots(ps4a,ps4b,ps4c,ncol=1,heights=c(.8,1.25,.8),guides="collect") & theme(legend.position="bottom")
+  # Tables retain numerical precision. Round values when typesetting the manuscript.
+  # Table 1: coverage at the two analytical scales.
+  tab1_long <- rbindlist(lapply(GROUPS,function(g) {
+    s <- sp[Group==g]; m <- master[Group==g]; z <- cells[Group==g]; aa <- a[Group==g]
+    o <- shift[Resolution==RES & Group==g]
+    if(nrow(o)!=1L || !near(o$species_prevalence,mean(s$Binary_Trait)) ||
+       !near(o$equal_H3_prevalence,mean(aa$proportion_ornamented)) ||
+       !near(o$incidence_prevalence,sum(aa$n_ornamented)/sum(aa$n_species))) stop("Prevalence mismatch.")
+    data.table(Group=g,Metric=c("Ecology-matched species","Primary species","Ornamented primary species",
+      "Primary species prevalence (%)","Matched occurrence records","Primary occurrence records",
+      "Matched species-cells","Primary species-cells","Primary unique geographic cells","Median primary cells per species",
+      "Median native SFT pixels per species","Median native depth pixels per species","Primary occupied H3 (res. 4)",
+      "Primary species-H3 incidences","Equal-H3 prevalence (%)","Incidence prevalence (%)"),
+      Value=c(nrow(m),nrow(s),sum(s$Binary_Trait),100*mean(s$Binary_Trait),sum(z$n_occurrences),sum(s$n_occurrences),
+        nrow(z),sum(s$n_cells),uniqueN(as.data.table(b8$primary_valid_cells)[Group==g,.(lon_cell,lat_cell)]),median(s$n_cells),median(s$n_native_pixels_SFT),median(s$n_native_pixels_Depth),nrow(aa),
+        sum(aa$n_species),100*o$equal_H3_prevalence,100*o$incidence_prevalence))
+  }))
+  # Keep the full coverage summary in memory; publish a compact main table.
+  tab1_full <- dcast(tab1_long,Metric~Group,value.var="Value")
+  main_metrics <- c("Ecology-matched species","Primary species","Ornamented primary species",
+    "Primary occurrence records","Primary species-cells","Primary unique geographic cells",
+    "Median primary cells per species","Median native SFT pixels per species",
+    "Primary occupied H3 (res. 4)","Primary species-H3 incidences",
+    "Primary species prevalence (%)","Equal-H3 prevalence (%)","Incidence prevalence (%)")
+  if(nrow(tab1_full)!=16L || !all(main_metrics %in% tab1_full$Metric)) stop("Incomplete coverage summary.")
+  tab1 <- tab1_full[match(main_metrics,Metric)]
+  tab1_labels <- c("Ecologically matched species","Species in primary analysis","Ornamented primary species",
+    "Occurrence records","Species–0.01° cells","Unique 0.01° cells","Median occupied cells per species",
+    "Median native SFT pixels per species","Occupied H3 cells (resolution 4)","Species–H3 incidences",
+    "Unique species (%)","Equal-H3 (%)","Species–H3 incidence (%)")
+  tab1[,Metric:=tab1_labels]
+  # Table 2: conditional species slopes and marginal H3 tests are not the same effect size.
+  tab2 <- eff[Model=="Primary",.(Predictor=fifelse(Predictor=="logDepth","Depth",Predictor),Group,
+    Log_odds=estimate,CI_lower=lower,CI_upper=upper,Species_p=p_value)]
+  t2 <- primary[Variable %in% CORE,.(Predictor=Variable,Group,H3_n=n_H3,H3_rho=rho,p_species_null=p_species,
+    p_spatial_null=p_spatial,p_combined_Holm=p_max_spatial_Holm)]
+  t2s <- ev[Scale=="Species" & Group %in% GROUPS & Variable %in% CORE,
+    .(Predictor=Variable,Group,Species_n=n_units,Species_rho=rho)]
+  if(nrow(t2s)!=4L || anyDuplicated(t2s,by=c("Predictor","Group")) ||
+      any(!is.finite(t2s$Species_rho))) stop("Missing species marginal associations.")
+  tab2 <- merge(tab2,t2s,by=c("Predictor","Group"),all.x=TRUE)
+  tab2 <- merge(tab2,t2,by=c("Predictor","Group"),all.x=TRUE)
+  tab2 <- tab2[order(match(Predictor,CORE),match(Group,c(GROUPS,"Difference")))]
+  setcolorder(tab2,c("Predictor","Group","Species_n","Species_rho","Log_odds","CI_lower","CI_upper",
+    "Species_p","H3_n","H3_rho","p_species_null","p_spatial_null","p_combined_Holm"))
+  joint_p <- ss[Model=="Primary",p_joint_interactions]
+  if(length(joint_p)!=1L || !is.finite(joint_p)) stop("Missing primary joint interaction test.")
+  # Table S1: the 78 matched species and why 14 are outside the primary cohort.
+  aud <- audit[Ecology_join_result=="Eligible_for_05"]
+  ak <- c("Group","species_std")
+  if(nrow(aud)!=78L || anyDuplicated(aud,by=ak) || !fsetequal(aud[,..ak],master[,..ak])) stop("Screening audit differs from 04.")
+  ai <- aud[master[,..ak],on=ak]
+  if(!identical(as.character(ai$TCI),as.character(master$TCI))||!near(ai$TCI_score,master$TCI_score)||
+     !identical(as.character(ai$Ecology_status),as.character(master$Ecology_status))) stop("Screening traits differ from 04.")
+  fields <- c("Group","Accepted_name","AphiaID","Subphylum","Family","Genus","Life_habit_std","Mobility_std","Feeding_mode_std",
+    "Ecology_status","TCI","TCI_score","TCI_morphotype","Morphology_review_status","Source or Evidence")
+  fields <- intersect(fields,names(master)); tabS1 <- master[,..fields]
+  tabS1[,Binary_Trait:=as.integer(TCI_score>0)]
+  for(v in intersect(c("Morphology_review_note","Supporting_sources"),names(ai))) tabS1[,(v):=ai[[v]]]
+  tabS1 <- merge(tabS1,sa[,.(Group,Accepted_name,n_total_cells,n_valid_cells,n_missing_core,n_deep_cells,Primary_status=status)],by=keys)
+  o4 <- occ[Resolution==RES,.(Group,Accepted_name,Primary_H3_occupancy=n_H3_occupied)]
+  if(nrow(o4)!=64L || anyDuplicated(o4,by=keys) || !fsetequal(o4[,..keys],sp[,..keys])) stop("Primary occupancy keys differ.")
+  tabS1 <- merge(tabS1,o4,by=keys,all.x=TRUE)
+  if(any(is.na(tabS1$Primary_H3_occupancy)!=(tabS1$Primary_status!="Included"))) stop("Primary occupancy inclusion mismatch.")
+  for(g in GROUPS) {
+    m <- h$incidence_matrices[[g]]
+    z <- o4[Group==g][match(colnames(m),Accepted_name)]
+    if(anyNA(z$Accepted_name) || !near(z$Primary_H3_occupancy,colSums(m))) stop("Table S1 occupancy mismatch.")
+  }
+  setorder(tabS1,Group,Accepted_name)
+  if(nrow(tabS1)!=78L || sum(tabS1$Primary_status=="Included")!=64L ||
+     !near(tabS1[sp[,..keys],on=keys]$Binary_Trait,sp$Binary_Trait)) stop("Table S1 cohort mismatch.")
+  # Table S2: screening and source metadata, in one table with sections.
+  sc <- screen[Region=="All"]
+  if(nrow(sc)!=8L || nrow(queries)!=6L || any(!queries$Status %in% c("cached","downloaded")) || sum(sc[Stage=="Ecology_matched",n_species_retained])!=78L ||
+    sum(sc[Stage=="Ecology_matched",n_occurrences_retained])!=107758L || sum(queries$n_records)!=1493267L) stop("Screening counts differ.")
+  s2a <- sc[,.(Section="Screening",Item=Stage,Group,Species=n_species_retained,Species_cells=n_cells_retained,
+    Occurrences=n_occurrences_retained,Cell_denominator=n_cells_total,Cell_coverage=cell_coverage)]
+  local <- screen[Stage=="Regional_K90" & Group=="Bivalvia" & Region!="All"]
+  if(nrow(local)!=3L || any(!is.finite(local$local_K90_cell_coverage) | local$local_K90_cell_coverage<.90-1e-12)) stop("Regional K90 coverage differs.")
+  s2k <- local[,.(Section="Regional K90",Item=Region,Group,Cell_denominator=n_cells_total,
+    Cell_coverage=local_K90_cell_coverage,Notes="Local shortlist fraction before the union of selected names")]
+  s2b <- rbindlist(lapply(GROUPS,function(g) {
+    s <- sp[Group==g]; data.table(Section="Primary environment",Item="SFT and depth 0–1000 m",Group=g,Species=nrow(s),
+      Species_cells=sum(s$n_cells),Occurrences=sum(s$n_occurrences),
+      Median_native_SFT_pixels=median(s$n_native_pixels_SFT),Median_native_depth_pixels=median(s$n_native_pixels_Depth))
+  }))
+  # All metrics moved out of the main table remain available in Table S2.
+  for(g in GROUPS) {
+    z <- s2a[Group==g & Item=="Ecology_matched"]
+    q <- s2b[Group==g]
+    if(nrow(z)!=1L || nrow(q)!=1L ||
+       !near(z$Occurrences,tab1_full[Metric=="Matched occurrence records",get(g)]) ||
+       !near(z$Species_cells,tab1_full[Metric=="Matched species-cells",get(g)]) ||
+       !near(q$Median_native_depth_pixels,tab1_full[Metric=="Median native depth pixels per species",get(g)]))
+      stop("Coverage transferred to Table S2 differs from Table 1 summary.")
+  }
+  s2c <- queries[,.(Section="OBIS query",Item=Region,Group,Occurrences=n_records,Source="OBIS",Notes=paste("Retrieved UTC:",retrieved_utc))]
+  layer <- dt(b8$native_layer_qc)
+  if(nrow(layer)!=5L || any(layer$Native_status!="verified")) stop("Native layers not verified.")
+  s2d <- layer[,.(Section="Environment",Item=Variable,Source=Layer_code,Unit=Documented_unit,
+    Resolution=paste(signif(Native_lon_resolution_deg,6),"x",signif(Native_lat_resolution_deg,6),"degrees"),MD5=Archive_md5,Notes=Description)]
+  coast <- b8$coastline_metadata
+  s2e <- data.table(Section="Environment",Item=c("Distance to coast","Latitude"),Source=c(coast$source,"Archived coordinates"),
+    Unit=c("km","degrees north"),Resolution=c("High-resolution L1 vector","Representative geographic cell coordinate"),
+    MD5=c(coast$archive_md5,NA_character_),Notes=c(coast$method,"Not an independently sampled environmental layer"))
+  tabS2 <- rbindlist(list(s2a,s2k,s2b,s2c,s2d,s2e),fill=TRUE)
+  # Table S3: selected sensitivities, all six effects per model, including failed common-hull fit.
+  smods <- c(names(sens_labels),"Common_convex_hulls")
+  tabS3 <- ss[Model %in% smods,.(Model,Estimator,Bivalvia,Brachiopoda,p_joint_interactions,status)]
+  fmt_ci <- function(b,l,u) ifelse(is.finite(b)&is.finite(l)&is.finite(u),sprintf("%.3f [%.3f, %.3f]",b,l,u),NA_character_)
+  for(v in c("SFT","logDepth")) for(g in c(GROUPS,"Difference")) {
+    z <- eff[Predictor==v & Group==g]; i <- match(tabS3$Model,z$Model)
+    tabS3[,(paste(v,g,sep="_")):=fmt_ci(z$estimate[i],z$lower[i],z$upper[i])]
+  }
+  tabS3 <- tabS3[match(smods,Model)]
+  # Add the primary intercept and group effect, not repeated for every sensitivity fit.
+  base <- dt(b8$coefficients)[Model=="Primary" & term %in% c("(Intercept)","GroupBrachiopoda")]
+  if(nrow(base)!=2L) stop("Missing primary baseline coefficients.")
+  tabS3 <- rbindlist(list(tabS3,base[,.(Model=paste("Primary:",term),Estimator, status="Fitted",
+    Baseline_log_odds_CI=fmt_ci(estimate_log_odds,lower,upper),Baseline_p=p_value)]),fill=TRUE)
+  # Table S4: primary tests, core multiscale checks and held-out model comparisons.
+  tm <- tests[(Resolution==RES & Min_species==1L) | (Variable %in% CORE & Min_species==1L) |
+    (Resolution==RES & Variable %in% CORE)]
+  t4a <- tm[,.(Section="H3 associations",Scale="Assemblage",Group,Resolution,Min_species,Variable,n_units=n_H3,
+    n_species,n_ornamented,rho,p_species,p_spatial,p_max_spatial_Holm,p_species_within_family,n_family_draws,family_status,
+    p_max_spatial_family_Holm,p_max_spatial_k8_Holm,fourth_corner_r,p_FC_max_spatial_Holm,status)]
+  t4b <- ev[Scale=="Species" & Variable %in% ENV,.(Section="Species marginal associations",Scale,Group,Variable,n_units,rho)]
+  t4c <- core[,.(Section="Core model prediction",Scale,Group,Variable="SFT + Depth",Scenario,n_units,Weighting,
+    fit_fraction=fraction_group_deviance,logloss_gain=delta_logloss,Brier_gain=delta_Brier,
+    logloss_core=logloss_full,logloss_group_only=logloss_reduced,status)]
+  fq <- dt(b11$fold_qc)[Scenario %in% unique(t4c$Scenario)]
+  if(anyDuplicated(fq,by=c("Scenario","Fold"))) stop("Duplicated validation folds.")
+  mean_finite <- function(x) if(any(is.finite(x))) mean(x[is.finite(x)]) else NA_real_
+  folds <- fq[,.(n_folds=.N,mean_overlap_pooled=mean_finite(fraction_test_species_seen),
+    mean_overlap_Bivalvia=mean_finite(fraction_test_species_seen_Bivalvia),
+    mean_overlap_Brachiopoda=mean_finite(fraction_test_species_seen_Brachiopoda)),by=Scenario]
+  if(nrow(folds)!=uniqueN(t4c$Scenario)) stop("Missing core validation folds.")
+  fold_long <- melt(folds,id.vars=c("Scenario","n_folds"),variable.name="Overlap_group",value.name="mean_test_species_seen")
+  fold_long[,Group:=sub("mean_overlap_","",as.character(Overlap_group))]
+  fold_long[Group=="pooled",Group:="Pooled"]
+  fold_long[,Overlap_group:=NULL]
+  t4c <- merge(t4c,fold_long,by=c("Scenario","Group"),all.x=TRUE,sort=FALSE)
+  if(anyNA(t4c$n_folds)) stop("Missing core validation fold counts.")
+  est <- dt(b11$predictive_validation)[Comparison=="Core_total" & Scenario %in% unique(t4c$Scenario),
+    .(Scenario,Group,CV_estimator=estimator)]
+  if(nrow(est)!=9L || anyDuplicated(est,by=c("Scenario","Group"))) stop("Missing core CV estimator details.")
+  t4c <- merge(t4c,est,by=c("Scenario","Group"),all.x=TRUE,sort=FALSE)
+  if(anyNA(t4c$CV_estimator)) stop("Missing core CV estimator.")
+  setcolorder(t4c,c("Section","Scale","Group","Variable","Scenario",setdiff(names(t4c),c("Section","Scale","Group","Variable","Scenario"))))
+  t4d <- dt(b12$tci_0_1_summary)[,.(Section="TCI 0–1 spatial sensitivity",Scale="Assemblage",Group,Resolution,
+    Variable,Scenario=Scope,n_units=n_pairs,rho,mean_prevalence=mean_cell_prevalence)]
+  t4e <- shift[,.(Section="Prevalence decomposition",Scale="Assemblage",Group,Resolution,Min_species=1L,
+    species_prevalence,equal_H3_prevalence,incidence_prevalence,occupancy_covariance_term,richness_covariance_term)]
+  t4f <- dt(b12$paired_summary)[Resolution==RES & Min_species %in% c(1L,3L) & Scope %in% scopes,
+    .(Section="Paired prevalence",Scale="Assemblage",Group="Paired",Resolution,Min_species,Scenario=Scope,
+      n_units=n_pairs,mean_Bivalvia,mean_Brachiopoda,mean_delta,status)]
+  t4g <- domain[,.(Section="Spatial comparison domain",Scale="Assemblage",Group,Resolution=RES,Min_species=1L,
+    Variable=as.character(Variable),Scenario=Scope,n_units=n_pairs,rho)]
+  # Preserve every core single deletion underlying Figure 4a, plus joint top-three deletions.
+  idel <- rbindlist(list(one,inf[deletion=="Top_3_occupancy"]),fill=TRUE)
+  t4h <- idel[,.(Section="Species deletion",Scale="Assemblage",Group,Resolution,Min_species=1L,Variable,
+    Scenario=deletion,Accepted_name,Binary_Trait,n_H3_occupied,n_units=n_H3_retained,n_H3_lost,
+    rho_full,rho_before_same_cells,rho_after,delta_rho,delta_rho_same_cells,Selected_max,Focal_species)]
+  setorder(t4h,Group,Variable,Scenario,Accepted_name)
+  if(nrow(t4h)!=nrow(sp)*length(CORE)+4L || sum(t4h$Selected_max,na.rm=TRUE)!=4L ||
+     sum(t4h$Focal_species,na.rm=TRUE)!=1L) stop("Incomplete Figure 4 source table.")
+  t4i <- ir[,.(Section="Single-deletion range",Scale="Assemblage",Group,Resolution=RES,Min_species=1L,
+    Variable=as.character(Variable),rho_full,rho_min=lo,rho_max=hi)]
+  if(nrow(t4a)!=38L || nrow(t4b)!=14L || nrow(t4c)!=9L || nrow(t4d)!=16L ||
+     nrow(t4e)!=6L || nrow(t4f)!=8L || nrow(t4g)!=28L || nrow(t4i)!=4L ||
+     sum(idel$deletion=="Top_3_occupancy")!=4L ||
+     !any(idel$Group=="Bivalvia" & idel$Variable=="SFT" & idel$Accepted_name=="Mytilus edulis")) stop("Incomplete supplementary summaries.")
+  tabS4 <- rbindlist(list(t4a,t4b,t4c,t4d,t4e,t4f,t4g,t4h,t4i),fill=TRUE)
+  if(nrow(tabS4)!=255L) stop("Unexpected Table S4 row count.")
+  for(g in GROUPS) for(v in CORE) {
+    z <- tab2[Group==g & Predictor==v]
+    a4 <- t4a[Group==g & Variable==v & Resolution==RES & Min_species==1L]
+    s4 <- t4b[Group==g & Variable==v]
+    if(nrow(z)!=1L || nrow(a4)!=1L || nrow(s4)!=1L ||
+       !near(z$Species_rho,s4$rho) || !near(z$H3_rho,a4$rho) ||
+       !near(z$p_combined_Holm,a4$p_max_spatial_Holm)) stop("Table 2 and S4 differ.")
+  }
+  # One set of seven figures, each in PNG and vector PDF, and six CSV tables.
+  plots <- list(Figure_2=fig2,Figure_3=fig3,Figure_4=fig4,Figure_S1=figS1,Figure_S2=figS2,Figure_S3=figS3,Figure_S4=figS4)
+  widths <- c(9,9,10,9,9.5,9,10); heights <- c(10,7,10.4,6.5,5.8,11,9)
+  tabs <- list(Table_1=tab1,Table_2=tab2,Table_S1=tabS1,Table_S2=tabS2,Table_S3=tabS3,Table_S4=tabS4)
+  dir.create(OUT,recursive=TRUE,showWarnings=FALSE)
+  stage <- tempfile("13_stage_",tmpdir=OUT); dir.create(stage); on.exit(unlink(stage,recursive=TRUE),add=TRUE)
+  for(i in seq_along(plots)) {
+    name <- names(plots)[i]; message("13 | ",name)
+    ggsave(file.path(stage,paste0(name,".png")),plots[[i]],width=widths[i],height=heights[i],dpi=600,bg="white")
+    # Cairo embeds text and handles scientific symbols; no rasterised plot panels.
+    if(!capabilities("cairo")) stop("Cairo PDF support is needed for the vector figures.")
+    ggsave(file.path(stage,paste0(name,".pdf")),plots[[i]],width=widths[i],height=heights[i],device=grDevices::cairo_pdf,bg="white")
+  }
+  for(nm in names(tabs)) fwrite(tabs[[nm]],file.path(stage,paste0(nm,".csv")),na="")
+  ref <- b8$prediction_reference
+  captions <- c(
+    "Figure 2. Cross-clade ornamentation composition and its spatial representation. (a,b) Proportions of recorded species classified as ornamented in occupied H3 cells (resolution 4; at least one recorded species per clade). Blank areas indicate no qualifying records for the clade, not confirmed absence; polygons show grid footprints, not continuous species ranges. (c) Prevalence among unique species, mean within-cell prevalence (equal H3), and prevalence among species-H3 incidences at three H3 resolutions. Both spatial weighting schemes share the same unique-species baseline; connecting lines are visual guides, not fitted scale-response functions. The colour legend identifies clades, whereas line type and point fill identify spatial weighting. (d) Numbers of recorded H3 cells per species (resolution 4), by ornamentation state. Boxes show medians and interquartile ranges on the log-transformed scale, whiskers extend to the most extreme observations within 1.5 times the interquartile range of the box, points are individual species, and open diamonds show arithmetic mean occupancy on the original count scale. Recorded occupancy is not corrected for detection or sampling effort.",
+    sprintf("Figure 3. Cross-clade ornamentation–environment relationships at species (a,b) and recorded assemblage (c,d) scales. Species curves are conditional binomial GLM predictions with pointwise 95%% Wald confidence intervals, restricted to the intersection of the clades' environmental convex hulls. Depth is held at %.1f m in (a), and seafloor temperature at %.2f degrees C in (b). Species points show fixed binary traits against median environments across occupied valid 0.01-degree cells, with vertical jitter. H3 points (resolution 4) show recorded ornamented-species proportions and are sized by recorded richness. Lines join adjacent eligible bins (eight equal-width bins on the plotted environmental scale, with common boundaries across clades and at least five H3 cells per clade per bin); x positions are bin-specific medians on the plotted environmental scale and y values are equal-cell means. These are marginal descriptive trends, not conditional model predictions. Depth is displayed on a log(1 + depth) axis. Corresponding panels use common horizontal limits and the same vertical percentage display range. The two rows differ in both analytical unit and statistical summary; marginal Spearman correlations for both scales are reported in Table 2 (descriptive comparisons, not formal tests of differences). A non-significant interaction does not establish equivalent environmental associations.",ref$Depth,ref$SFT),
+    sprintf("Figure 4. Species contributions, statistical support and generalisability of ornamentation–environment associations. (a) Changes in Spearman correlations after deleting individual species, calculated as rho after deletion minus rho before deletion on the same retained H3 cells (resolution 4), with environmental summaries held fixed. Each point is a species with a defined contrast (%d of %d single-deletion contrasts across both predictors and clades); the horizontal axis gives recorded occupancy on a log10 scale, and filled and open circles distinguish ornamented and non-ornamented species. Larger labelled points mark the largest absolute change per clade and predictor, with ties resolved by species name; Mytilus edulis is also labelled for the bivalve SFT association. Points may overlap. No relationship between occupancy and influence is fitted. Its full-domain correlation is %.3f; on the retained cells it changes from %.3f to %.3f (%d cells retained; %d lost). The changes are descriptive influence diagnostics, not tests or causal effects. (b,c) Observed equal-H3 Spearman correlations (circles) and central 95%% null ranges (horizontal segments), not confidence intervals. The species-label null permutes fixed species trait labels while retaining the recorded incidence matrix; the spatial null uses Pearson correlations between fixed response ranks and spectrally randomized environmental rank scores. Both panels encode the same combined decision: the maximum of the two p-values, adjusted by Holm across 14 primary tests (open circles: adjusted P > 0.05; filled circles: adjusted P ≤ 0.05; crosses: not tested, if present). (d) Held-out log-loss gain (group-only model loss minus core model loss). The core model includes group-by-environment interactions for seafloor temperature and log depth. Positive gain indicates better held-out prediction; bar labels are rounded to three decimals and are point estimates, not significance tests. Species holdouts use leave-one-clade-family-out validation with bias-reduced logistic regression; H3 holdouts use fractional logit with buffered spatial blocks (500 km blocks and a 100 km buffer). Species and H3 holdouts predict different targets; spatial holdouts can share species with training data. Fold counts and species overlap are reported in Table S4.",nrow(influence_plot),nrow(one),
+      focal$rho_full,focal$rho_before_same_cells,focal$rho_after,focal$n_H3_retained,focal$n_H3_lost),
+    "Figure S1. H3 richness thresholds and record coverage. (a) Number of retained H3 cells by minimum recorded species richness and H3 resolution; the vertical axis uses log(1 + count) to retain zeros. (b) Recorded species richness versus occurrence count at resolution 4 (one point per occupied clade-specific H3 cell; occurrence counts on a log10 axis). Occurrence counts are neither individual abundance nor standardized sampling effort.",
+    "Figure S2. Species model sensitivity. Conditional log-odds slopes and Brachiopoda-minus-Bivalvia differences with pointwise 95% Wald intervals, on the fixed pooled primary standard deviation scale. TCI 0–1 excludes species with higher scores; it does not recode them. Depth limits can change species membership and environmental medians. The common marginal range restriction is distinct from the two-dimensional common convex-hull restriction, for which the fit showed complete or quasi-complete separation (Table S3).",
+    "Figure S3. Marginal environment and region relationships at H3 resolution 4. Point size indicates recorded richness in the continuous panels; lines join adjacent eligible bin means. The regional panel uses within-region H3 strata (a boundary H3 can contribute to more than one region); boxes summarize medians and interquartile ranges, with 1.5-IQR whiskers and individual strata as points. Continuous panels use the same binning rule as Figure 3. No independent-H3 confidence intervals are shown.",
+    "Figure S4. Paired spatial comparisons and species influence. (a) Mean paired difference in ornamented-species proportion (Brachiopoda minus Bivalvia); n denotes paired H3 cells. Marginal SFT and depth overlap requires overlap of both within-cell environmental ranges. Shared H3 with all recorded species and shared 0.01-degree cells use the same H3 set, before and after restricting species records to common fine cells. (b) Core marginal associations across comparison domains, separating changes in geographic support, environmental summaries and species composition. Own environment uses clade-specific records; pooled environment uses both clades; shared environment uses only shared fine cells. (c) Filled circles show full correlations; bars span single-species deletion results; arrows connect the pre-deletion correlation on retained H3 to the result after deleting the three most widely recorded species; crosses mark the endpoint. Environmental summaries remain fixed in the deletion analysis. These are descriptive sensitivity ranges, not confidence intervals. Figure 4a relates recorded occupancy to the same-retained-cell single-species changes, whereas the ranges here include changes in retained spatial support. Geographic overlap is not contemporaneous co-occurrence.",
+    "Table 1. Dataset composition and coverage. The first row reports the 78 ecologically matched species before environmental screening; all other rows describe the primary cohort (valid seafloor temperature and depth 0–1000 m). Matched occurrence and species-cell counts and median native depth pixels are retained in Table S2. Species-cells count each species once per 0.01-degree cell; unique geographic cells count each cell once within each clade. H3 counts use resolution 4 and at least one recorded species per clade. Equal-H3 prevalence is the unweighted mean of within-cell proportions; incidence prevalence weights cells by recorded richness.",
+    sprintf("Table 2. Core ornamentation–environment associations. Species_rho and H3_rho are marginal Spearman correlations with fixed binary traits and within-cell ornamented-species proportions, respectively. Species GLM coefficients are conditional log-odds slopes per pooled primary standard deviation of seafloor temperature or log(1 + depth), with pointwise 95%% Wald intervals. Difference is Brachiopoda minus Bivalvia; marginal correlations and H3 tests are blank for this row because no direct contrast of marginal correlations was tested. The joint species interaction likelihood-ratio test gives P = %.3f. Combined H3 p-values use the maximum of the species-label and spatial-null p-values, Holm-adjusted across all 14 primary H3 tests.",joint_p),
+    "Table S1. Matched species, evidence, fixed TCI and inclusion in the primary dataset. Primary H3 occupancy is the number of recorded H3 cells at resolution 4 after environmental screening; blank for excluded species. The recorded review status is retained; it does not imply independent validation of all species.",
+    "Table S2. Screening and environmental data provenance. Pooled screening cell coverage uses the original summed regional species-cell denominators. Regional K90 rows report the original local shortlist coverage and denominator before taking the union of selected names. OBIS query counts are before cleaning. Primary environment rows include median native SFT and depth pixel counts per species. Environment rows give native raster resolution, not the 0.01-degree extraction grid.",
+    "Table S3. Selected model sensitivities. Cells contain estimate [95% Wald interval]; failed fits are blank with a recorded status. Joint interaction p-values are likelihood-ratio tests where available. Primary baseline terms are included at the end.",
+    "Table S4. Multiscale associations, dependence-aware tests, prediction, prevalence decomposition, spatial domains and deletion sensitivity. Sections use distinct fields; blanks are not applicable or not estimated. Core tests include all richness thresholds at resolution 4, with insufficient coverage retained as a status. Holm correction uses 14 tests within each resolution and richness scenario; fourth-corner spatial tests and the alternative spatial graph (k = 8) are reported where available. Within-family draw counts and statuses distinguish exact and Monte Carlo sensitivity tests; neither is a full phylogenetic correction. Fit fraction is the reduction in deviance divided by group-only deviance. Pooled and clade-specific held-out gains are group-only minus core loss; raw losses, CV estimators and scenario-level fold counts are also reported. Mean test-species overlap is the unweighted mean of available fold fractions (pooled: mean of available clade fractions within each fold); it is not a fraction of all unique test species pooled across folds. Species holdout overlap is not applicable. Prevalences, covariance terms and paired mean differences are proportions (multiply by 100 for percentages or percentage points). Paired group contrasts are descriptive, not tests of equality. Single-deletion rows include every primary species for each core predictor. Selected_max identifies the largest absolute same-retained-cell change within each clade and predictor; Focal_species identifies Mytilus edulis for bivalve SFT. Undefined correlations remain blank. The field delta_rho uses the full-domain baseline; delta_rho_same_cells uses the retained-cell baseline. Occupancy and binary trait are reported for single deletions, not joint deletions. Range rows span all defined single-deletion correlations after removal. Full results remain in outputs/tables and the model bundles."
+  )
+  writeLines(c("Manuscript output notes", "Figure 1 is prepared separately; this script does not edit it.",
+    "Source: final 04–12 outputs, no new model fits. CSVs retain numerical precision.",
+    "Map base: Natural Earth medium-scale countries (display only).", "",captions,"", "Input MD5:",
+    paste(names(hashes),unname(hashes)),"", "Package versions:",paste(packages,vapply(packages,function(p)as.character(packageVersion(p)),character(1))),
+    "",capture.output(sessionInfo())),file.path(stage,"captions_and_provenance.txt"),useBytes=TRUE)
+  if(!identical(tools::md5sum(inputs),hashes)) stop("Input files changed during 13.")
+  staged <- list.files(stage,full.names=TRUE)
+  if(length(staged)!=21L || any(file.info(staged)$size<=0)) stop("Incomplete manuscript output.")
+  dest <- file.path(OUT,basename(staged))
+  if(!all(file.copy(staged,dest,overwrite=TRUE)) || !identical(unname(tools::md5sum(staged)),unname(tools::md5sum(dest)))) stop("Output replacement failed; rerun 13.")
+  message("13 | Table 1 (13 publication metrics):"); print(tab1,nrows=Inf)
+  message("13 | Table 2:"); print(tab2,nrows=Inf)
+  message("13 | Core prediction gains:"); print(cc[,.(Scenario,Group,delta_logloss,status)])
+  message("13 | Figure 4a: single-species contrasts on the same retained H3:")
+  print(one[Selected_max | Focal_species,.(Group,Variable,Accepted_name,n_H3_occupied,n_H3_retained,n_H3_lost,
+    rho_full,rho_before_same_cells,rho_after,delta_rho_same_cells,Selected_max,Focal_species)],nrows=Inf)
+  message("13 | Defined single-deletion contrasts: ",nrow(influence_plot)," / ",nrow(one))
+  message("13 | Supplementary table dimensions:"); print(data.table(Table=names(tabs)[3:6],Rows=vapply(tabs[3:6],nrow,integer(1)),Columns=vapply(tabs[3:6],ncol,integer(1))))
+  message("13 | Completed: seven figures (PNG and PDF), six tables, and captions/provenance in ",OUT)
+  invisible(dest)
+}
+main()
