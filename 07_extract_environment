@@ -1,0 +1,831 @@
+# 07 | Extract environmental data and check species coverage
+# Run from the project root after 05. Keep the archived Bio-ORACLE grid unchanged.
+# The extended grid supports species and recorded-assemblage analyses.
+# Includes the former 07b spatial coverage audit; run this script once.
+
+cell_file <- "outputs/05_matched_species_cells.rds"
+environment_file <- "outputs/07_environment_grid_0p01.rds"
+cache_dir <- Sys.getenv("BIOORACLE_CACHE_DIR", unset = "cache/bio_oracle")
+
+extended_file <- "outputs/07_environment_grid_extended_0p01.rds"
+coast_dir <- "cache/gshhg"
+coast_url <- "https://www.soest.hawaii.edu/pwessel/gshhg/gshhg-shp-2.3.7.zip"
+coast_zip <- file.path(coast_dir, "gshhg-shp-2.3.7.zip")
+
+coverage_file <- "outputs/tables/07_environment_coverage_qc.csv"
+layer_file <- "outputs/tables/07_environment_layer_qc.csv"
+
+# Keep the archived environment grid unless a new extraction is intended.
+ALLOW_NEW_EXTRACTION <- FALSE
+CHECK_NATIVE_PIXELS <- TRUE
+ALLOW_COAST_DOWNLOAD <- FALSE
+EXPECTED_COAST_MD5 <- "cb82015f8533f9611b4adba2c404ba44"
+PRIMARY_DEPTH_M <- 1000  # For coverage checks only; 08 sets the model domain.
+grid_resolution <- 0.01
+layer_codes <- c(
+  SST = "BO22_tempmean_ss",
+  SFT = "BO21_tempmean_bdmean",
+  Bathymetry = "BO_bathymean",
+  Salinity = "BO22_salinitymean_bdmean",
+  Chlorophyll = "BO22_chlomean_ss"
+)
+
+packages <- c("data.table", "sf", "s2", "raster", "h3jsr")
+if (!file.exists(environment_file) && ALLOW_NEW_EXTRACTION) {
+  packages <- c(packages, "sdmpredictors")
+}
+missing_packages <- packages[!vapply(packages, requireNamespace,
+                                    logical(1), quietly = TRUE)]
+if (length(missing_packages)) {
+  stop("Missing R packages: ", paste(missing_packages, collapse = ", "))
+}
+suppressPackageStartupMessages(library(data.table))
+if (!file.exists(cell_file)) stop("Run script 05 first: ", cell_file)
+occurrence_file <- "outputs/04_matched_occurrences_for_05.rds"
+if (!file.exists(occurrence_file)) stop("Run script 04 first: ", occurrence_file)
+fixed_inputs <- c(occurrence_file, cell_file, if (file.exists(environment_file)) environment_file)
+fixed_md5 <- tools::md5sum(fixed_inputs)
+
+if (!file.exists(environment_file) && !ALLOW_NEW_EXTRACTION) {
+  stop("Archived environment grid is missing. Restore it or set ALLOW_NEW_EXTRACTION = TRUE for a new extraction.")
+}
+cells <- as.data.table(readRDS(cell_file))
+required <- c("lon_cell", "lat_cell", "decimalLongitude", "decimalLatitude")
+species_keys <- c("Group", "Region", "Accepted_name", "AphiaID", "Binary_Trait")
+if (!nrow(cells) || !all(c(required, species_keys) %in% names(cells))) {
+  stop("Script 05 cell data lack required coordinates.")
+}
+if (!all(vapply(cells[, ..required], is.numeric, logical(1))) ||
+    any(!is.finite(as.matrix(cells[, ..required])))) {
+  stop("Script 05 cell coordinates must be finite and numeric.")
+}
+if (anyNA(cells[, ..species_keys]) ||
+    any(!cells$Group %in% c("Bivalvia", "Brachiopoda")) ||
+    any(!cells$Region %in% c("Mediterranean", "Atl-North", "Atl-South")) ||
+    !setequal(cells$Group, c("Bivalvia", "Brachiopoda")) ||
+    any(!cells$Binary_Trait %in% c(0, 1)) ||
+    any(abs(cells$decimalLongitude) > 180 | abs(cells$decimalLatitude) > 90) ||
+    anyDuplicated(cells, by = c("Group", "Accepted_name", "lon_cell", "lat_cell")) ||
+    anyDuplicated(unique(cells[, .(Group, Accepted_name, AphiaID, Binary_Trait)]),
+                  by = c("Group", "Accepted_name"))) {
+  stop("Invalid species identities, traits or duplicate species-cells in 05.")
+}
+if (any(cells$lon_cell != floor((cells$decimalLongitude + 180) /
+                                grid_resolution)) ||
+    any(cells$lat_cell != floor((cells$decimalLatitude + 90) /
+                                grid_resolution))) {
+  stop("Script 05 cell indices disagree with the 0.01-degree grid.")
+}
+
+# Use the observed location nearest each 0.01-degree cell centre.
+points <- unique(cells[, ..required])
+points[, center_distance_sq :=
+         (decimalLongitude - (lon_cell * grid_resolution - 180 +
+                                grid_resolution / 2))^2 +
+         (decimalLatitude - (lat_cell * grid_resolution - 90 +
+                               grid_resolution / 2))^2]
+setorder(points, lon_cell, lat_cell, center_distance_sq,
+         decimalLongitude, decimalLatitude)
+points <- points[, .SD[1L], by = .(lon_cell, lat_cell)]
+points[, center_distance_sq := NULL]
+setorder(points, lon_cell, lat_cell)
+
+if (file.exists(environment_file)) {
+  existing <- readRDS(environment_file)
+  existing_dt <- as.data.table(existing)
+  metadata <- attr(existing, "bio_oracle")
+  needed <- c(required, "SST", "SFT", "Depth", "Salinity", "Chlorophyll")
+  same_keys <- all(required %in% names(existing_dt)) &&
+    nrow(existing_dt) == nrow(points) &&
+    !anyDuplicated(existing_dt, by = c("lon_cell", "lat_cell"))
+  if (same_keys) {
+    setorder(existing_dt, lon_cell, lat_cell)
+    same_keys <- identical(as.matrix(points[, ..required]),
+                           as.matrix(existing_dt[, ..required]))
+  }
+  if (!is.list(metadata) || !all(needed %in% names(existing_dt)) || !same_keys ||
+      !identical(metadata$layer_codes, layer_codes) ||
+      !identical(metadata$grid_resolution, grid_resolution)) {
+    stop("Existing environment grid differs from Script 05 or layer definitions: ",
+         environment_file, ". Preserve the old file before rebuilding.")
+  }
+  env <- copy(existing_dt)
+  grid_status <- "archived_reused"
+  message("07 | Reusing validated environmental grid: ", environment_file)
+} else {
+  dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+  xy <- as.matrix(points[, .(decimalLongitude, decimalLatitude)])
+  env <- copy(points)
+
+  for (variable in names(layer_codes)) {
+    code <- unname(layer_codes[[variable]])
+    message("07 | Loading ", variable, " (", code, ")")
+    raster_layer <- tryCatch(
+      sdmpredictors::load_layers(code, datadir = cache_dir,
+                                 rasterstack = TRUE),
+      error = function(e) {
+        stop("Bio-ORACLE layer ", code, " could not be loaded: ",
+             conditionMessage(e), call. = FALSE)
+      }
+    )
+    if (raster::nlayers(raster_layer) != 1L ||
+        !raster::isLonLat(raster_layer)) {
+      stop("Unexpected CRS or layer count for ", code)
+    }
+    values <- as.numeric(raster::extract(raster_layer, xy))
+    if (length(values) != nrow(env)) {
+      stop("Extraction length mismatch for ", code)
+    }
+    env[, (variable) := values]
+    rm(raster_layer, values)
+    invisible(gc(verbose = FALSE))
+  }
+
+  # Negative elevation represents marine bathymetry (positive depth).
+  env[, Depth := fifelse(is.finite(Bathymetry) & Bathymetry <= 0,
+                         -Bathymetry, NA_real_)]
+  env[, Bathymetry := NULL]
+  env[is.finite(Chlorophyll) & Chlorophyll < 0, Chlorophyll := NA_real_]
+  cache_files <- unlist(lapply(layer_codes, function(code) {
+    list.files(cache_dir,
+               pattern = paste0("^", code, "_lonlat[.](zip|tif)$"),
+               full.names = TRUE)
+  }), use.names = FALSE)
+  hashes <- if (length(cache_files)) unname(tools::md5sum(cache_files)) else character()
+  attr(env, "bio_oracle") <- list(
+    layer_codes = layer_codes,
+    grid_resolution = grid_resolution,
+    source = "Bio-ORACLE via sdmpredictors::load_layers",
+    extract_method = "Observed location closest to occupied 0.01-degree cell centre",
+    cache_files = setNames(hashes, basename(cache_files)),
+    sdmpredictors_version = as.character(utils::packageVersion("sdmpredictors"))
+  )
+  dir.create(dirname(environment_file), recursive = TRUE,
+             showWarnings = FALSE)
+  # Publish a new snapshot only after the checks below.
+  grid_status <- "new_extraction"
+}
+
+# Check values without replacing or filling missing data.
+variables <- c("SFT", "SST", "Depth", "Salinity", "Chlorophyll")
+if (!all(vapply(env[, ..variables], is.numeric, logical(1))) ||
+    anyDuplicated(env, by = c("lon_cell", "lat_cell")) ||
+    any(vapply(env[, ..variables], function(x) !any(is.finite(x)), logical(1))) ||
+    any(is.finite(env$Depth) & env$Depth < 0) ||
+    any(is.finite(env$Chlorophyll) & env$Chlorophyll < 0) ||
+    any(is.finite(env$Salinity) & env$Salinity < 0)) {
+  stop("Environmental grid failed value or key checks. Inspect the saved data.")
+}
+metadata <- if (grid_status == "archived_reused") attr(existing, "bio_oracle") else attr(env, "bio_oracle")
+if (!is.list(metadata)) stop("Missing Bio-ORACLE metadata.")
+
+# Check native pixels only against archived, checksum-matched raster files.
+# No raster is downloaded or substituted when the saved grid is reused.
+layer_table <- data.table(
+  Variable = c("SST", "SFT", "Depth", "Salinity", "Chlorophyll"),
+  Layer_code = unname(layer_codes),
+  Description = c("Mean surface temperature", "Mean bottom temperature at mean depth",
+                  "Mean bathymetry, converted to positive depth",
+                  "Mean bottom salinity at mean depth", "Mean surface chlorophyll-a"),
+  Documented_unit = c("degree C", "degree C", "m", "PSS", "mg m-3"),
+  Grid_status = grid_status,
+  Extraction_sdmpredictors_version = if (length(metadata$sdmpredictors_version) == 1L)
+    as.character(metadata$sdmpredictors_version) else NA_character_,
+  Native_status = if (CHECK_NATIVE_PIXELS) "archive_unavailable" else "not_requested",
+  Native_lon_resolution_deg = NA_real_, Native_lat_resolution_deg = NA_real_,
+  Archive_file = NA_character_, Archive_md5 = NA_character_
+)
+# A layer can have a different grid or mask from the other layers.
+xy <- as.matrix(env[, .(decimalLongitude, decimalLatitude)])
+pixels <- env[, .(lon_cell, lat_cell)]
+
+check_native <- function(code, variable, expected, hashes) {
+  result <- list(status = "archive_unavailable", res = c(NA_real_, NA_real_),
+                 file = NA_character_, hash = NA_character_,
+                 pixel = rep(NA_real_, length(expected)))
+  if (!requireNamespace("raster", quietly = TRUE)) {
+    result$status <- "raster_package_missing"
+    return(result)
+  }
+  if (!length(hashes) || is.null(names(hashes))) return(result)
+  files <- names(hashes)[names(hashes) %in% paste0(code, "_lonlat.", c("tif", "zip"))]
+  files <- files[order(!endsWith(files, ".tif"))]
+  if (!length(files)) return(result)
+  for (f in files) {
+    path <- file.path(cache_dir, f)
+    if (!file.exists(path)) next
+    hash <- unname(tools::md5sum(path))
+    if (is.na(hash) || is.na(hashes[[f]]) || hash != hashes[[f]]) {
+      result$status <- "archive_checksum_mismatch"
+      next
+    }
+    result$file <- f
+    result$hash <- hash
+    result$status <- "raster_read_failed"
+    tmp <- tempfile("bio_oracle_")
+    attempt <- tryCatch({
+      if (endsWith(f, ".zip")) {
+        members <- utils::unzip(path, list = TRUE)$Name
+        tifs <- members[grepl("[.]tif$", members, ignore.case = TRUE)]
+        if (length(tifs) != 1L) stop("Expected one TIFF in the archive")
+        dir.create(tmp)
+        path <- utils::unzip(path, files = tifs, exdir = tmp, junkpaths = TRUE)
+      }
+      r <- raster::raster(path)
+      if (!raster::isLonLat(r)) stop("Expected a longitude/latitude raster")
+      values <- as.numeric(raster::extract(r, xy))
+      if (variable == "Depth") {
+        values <- ifelse(is.finite(values) & values <= 0, -values, NA_real_)
+      }
+      if (variable == "Chlorophyll") values[is.finite(values) & values < 0] <- NA_real_
+      ok <- is.finite(expected)
+      same <- identical(is.finite(values), ok) &&
+        isTRUE(all.equal(values[ok], expected[ok], tolerance = 1e-8,
+                         check.attributes = FALSE))
+      ids <- as.numeric(raster::cellFromXY(r, xy))
+      if (!same || any(!is.finite(ids[ok]))) {
+        list(status = "archived_values_differ")
+      } else {
+        ids[!ok] <- NA_real_
+        list(status = "verified", res = raster::res(r), pixel = ids)
+      }
+    }, error = function(e) list(status = "raster_read_failed"))
+    unlink(tmp, recursive = TRUE)
+    result$status <- attempt$status
+    if (identical(attempt$status, "verified")) {
+      result$res <- attempt$res
+      result$pixel <- attempt$pixel
+      return(result)
+    }
+  }
+  result
+}
+
+for (i in seq_len(nrow(layer_table))) {
+  variable <- layer_table$Variable[i]
+  result <- if (CHECK_NATIVE_PIXELS) {
+    check_native(layer_table$Layer_code[i], variable, env[[variable]], metadata$cache_files)
+  } else list(status = "not_requested", res = c(NA_real_, NA_real_),
+              file = NA_character_, hash = NA_character_, pixel = rep(NA_real_, nrow(env)))
+  set(layer_table, i, "Native_status", result$status)
+  set(layer_table, i, "Native_lon_resolution_deg", result$res[1L])
+  set(layer_table, i, "Native_lat_resolution_deg", result$res[2L])
+  set(layer_table, i, "Archive_file", result$file)
+  set(layer_table, i, "Archive_md5", result$hash)
+  pixels[, (paste0(variable, "_pixel")) := result$pixel]
+}
+
+if (CHECK_NATIVE_PIXELS && any(layer_table$Native_status != "verified")) {
+  print(layer_table[, .(Variable, Native_status, Archive_file)])
+  stop("Restore the five verified raster archives before continuing.")
+}
+
+# Use the fixed GSHHG 2.3.7 high-resolution ocean/land shoreline (L1).
+# Keep all islands in the source; do not crop or use administrative borders.
+# The distance is unsigned and measured to a line, not to a land polygon.
+get_coast <- function() {
+  dir.create(coast_dir, recursive = TRUE, showWarnings = FALSE)
+  if (!file.exists(coast_zip)) {
+    if (!ALLOW_COAST_DOWNLOAD) stop("Restore the GSHHG archive: ", coast_zip)
+    tmp <- tempfile(".gshhg_", tmpdir = coast_dir, fileext = ".zip")
+    on.exit(unlink(tmp), add = TRUE)
+    old_timeout <- getOption("timeout")
+    on.exit(options(timeout = old_timeout), add = TRUE)
+    options(timeout = max(600, old_timeout))
+    message("07 | Downloading fixed GSHHG 2.3.7 shoreline archive")
+    status <- utils::download.file(coast_url, tmp, mode = "wb", method = "libcurl")
+    if (status != 0L) stop("GSHHG download failed: ", coast_url)
+    if (!identical(unname(tools::md5sum(tmp)), EXPECTED_COAST_MD5)) {
+      stop("Downloaded GSHHG archive differs from the study snapshot.")
+    }
+    members <- utils::unzip(tmp, list = TRUE)$Name
+    if (!any(grepl("(^|/)GSHHS_h_L1[.]shp$", members))) {
+      stop("Downloaded archive lacks the expected GSHHG shoreline.")
+    }
+    if (file.exists(coast_zip) || !file.rename(tmp, coast_zip)) {
+      stop("Could not save the shoreline archive without overwriting it.")
+    }
+  }
+  hash <- unname(tools::md5sum(coast_zip))
+  if (!identical(hash, EXPECTED_COAST_MD5)) {
+    stop("GSHHG archive differs from the study snapshot. Restore the original file.")
+  }
+  hash_file <- paste0(coast_zip, ".md5")
+  if (file.exists(hash_file) && !identical(readLines(hash_file, warn = FALSE), hash)) {
+    stop("GSHHG cache checksum changed. Restore the original archive.")
+  }
+  members <- utils::unzip(coast_zip, list = TRUE)$Name
+  selected <- grep("(^|/)GSHHS_h_L1[.](shp|shx|dbf|prj)$", members, value = TRUE)
+  if (!setequal(tools::file_ext(selected), c("shp", "shx", "dbf", "prj")) ||
+      length(selected) != 4L) stop("Expected one complete GSHHG high-resolution L1 shapefile.")
+  tmp_dir <- tempfile("gshhg_")
+  dir.create(tmp_dir)
+  on.exit(unlink(tmp_dir, recursive = TRUE), add = TRUE)
+  extracted <- utils::unzip(coast_zip, files = selected, exdir = tmp_dir, junkpaths = TRUE)
+  shp <- extracted[endsWith(extracted, ".shp")]
+  land <- sf::st_read(shp, quiet = TRUE)
+  if (!nrow(land) || is.na(sf::st_crs(land))) stop("Invalid GSHHG shoreline source.")
+  land <- sf::st_transform(land, 4326)
+  # Extract polygon rings without clipping or dissolving them.
+  lines <- suppressWarnings(sf::st_cast(sf::st_boundary(sf::st_geometry(land)), "LINESTRING"))
+  lines <- lines[!sf::st_is_empty(lines)]
+  # Split long coastlines into overlapping vertex chunks for efficient nearest-line searches.
+  # Adjacent chunks share one vertex, so no shoreline segment is removed or added.
+  chunks <- lapply(lines, function(line) {
+    m <- unclass(line)
+    if (nrow(m) < 2L) return(list())
+    lapply(seq.int(1L, nrow(m) - 1L, by = 200L), function(i) {
+      sf::st_linestring(m[i:min(i + 200L, nrow(m)), 1:2, drop = FALSE])
+    })
+  })
+  coast <- sf::st_sfc(unlist(chunks, recursive = FALSE), crs = 4326)
+  if (!length(coast)) stop("No coastline line segments were recovered.")
+  if (!file.exists(hash_file)) writeLines(hash, hash_file)
+  list(geometry = coast, md5 = hash)
+}
+
+coast_distance <- function(d) {
+  previous_s2 <- sf::sf_use_s2()
+  on.exit(sf::sf_use_s2(previous_s2), add = TRUE)
+  sf::sf_use_s2(TRUE)
+  shore <- get_coast()
+  locations <- sf::st_as_sf(as.data.frame(d[, ..required]),
+    coords = c("decimalLongitude", "decimalLatitude"), crs = 4326)
+  # S2 computes nearest features and distances on the sphere.
+  nearest <- sf::st_nearest_feature(locations, shore$geometry)
+  if (anyNA(nearest)) stop("Nearest coastline search failed.")
+  distance_km <- as.numeric(sf::st_distance(locations, shore$geometry[nearest],
+                                           by_element = TRUE)) / 1000
+  if (length(distance_km) != nrow(d) || any(!is.finite(distance_km) | distance_km < 0)) {
+    stop("Invalid distance to coastline.")
+  }
+  list(distance = distance_km, metadata = list(
+    source = "GSHHG 2.3.7", url = coast_url, archive = basename(coast_zip),
+    archive_md5 = shore$md5, resolution = "high", level = "L1 (ocean-land)",
+    unit = "km", method = "S2 spherical minimum distance to shoreline line segments",
+    location = "Same representative coordinate as the archived Bio-ORACLE grid",
+    sf_version = as.character(utils::packageVersion("sf")),
+    s2_version = as.character(utils::packageVersion("s2"))))
+}
+
+# Store additional fields separately; never overwrite the original environment grid.
+message("07 | Calculating distance to nearest ocean coastline")
+coast_result <- coast_distance(env)
+extended <- merge(copy(env), pixels, by = c("lon_cell", "lat_cell"), sort = FALSE)
+# Match by explicit key, not merge row order.
+coast_values <- env[, .(lon_cell, lat_cell)]
+coast_values[, Distance_to_coast_km := coast_result$distance]
+extended <- merge(extended, coast_values, by = c("lon_cell", "lat_cell"), sort = FALSE)
+setorder(extended, lon_cell, lat_cell)
+if (nrow(extended) != nrow(env) || anyDuplicated(extended, by = c("lon_cell", "lat_cell"))) {
+  stop("Extended environmental grid changed the input keys.")
+}
+# Keep the former SST gate for comparison; the primary rule uses SFT and depth.
+extended[, `:=`(
+  valid_SFT_Depth = is.finite(SFT) & is.finite(Depth) & Depth >= 0 & Depth <= PRIMARY_DEPTH_M,
+  valid_08 = is.finite(SFT) & is.finite(SST) & is.finite(Depth) & Depth >= 0 & Depth <= PRIMARY_DEPTH_M
+)]
+attr(extended, "bio_oracle") <- metadata
+attr(extended, "coastline") <- coast_result$metadata
+attr(extended, "native_pixel_qc") <- as.data.frame(layer_table)
+attr(extended, "coverage_depth_m") <- PRIMARY_DEPTH_M
+
+# Join the saved grid to species-cells. Keep all rows for the coverage audit.
+# Coverage uses the same core rule as 08; the former SST gate is diagnostic.
+joined <- merge(cells[, c(species_keys, "lon_cell", "lat_cell"), with = FALSE],
+                extended[, c("lon_cell", "lat_cell", variables, "Distance_to_coast_km"), with = FALSE],
+                by = c("lon_cell", "lat_cell"), all.x = TRUE, sort = FALSE)
+if (nrow(joined) != nrow(cells)) stop("Environmental join changed the number of rows.")
+joined <- merge(joined, pixels, by = c("lon_cell", "lat_cell"), all.x = TRUE, sort = FALSE)
+if (nrow(joined) != nrow(cells)) stop("Native pixel join changed the number of rows.")
+joined[, `:=`(
+  geographic_id = paste(lon_cell, lat_cell, sep = ":"),
+  valid_SFT_Depth = is.finite(SFT) & is.finite(Depth) &
+    Depth >= 0 & Depth <= PRIMARY_DEPTH_M,
+  valid_08 = is.finite(SFT) & is.finite(SST) & is.finite(Depth) &
+    Depth >= 0 & Depth <= PRIMARY_DEPTH_M
+)]
+
+# Counts use species-cells unless the scope is explicitly geographic.
+# Native pixel counts are NA if the archived raster could not be verified.
+count_coverage <- function(d) {
+  n <- nrow(d)
+  primary <- d$valid_SFT_Depth
+  legacy <- d$valid_08
+  out <- list(n_units = n, n_geographic_cells = uniqueN(d$geographic_id),
+              n_species = uniqueN(d$Accepted_name, na.rm = TRUE),
+              n_missing_core = sum(!is.finite(d$SFT) | !is.finite(d$Depth)),
+              n_deeper_than_primary = sum(is.finite(d$SFT) &
+                is.finite(d$Depth) & d$Depth > PRIMARY_DEPTH_M),
+              n_valid_primary = sum(primary),
+              n_valid_SFT_Depth_only = sum(d$valid_SFT_Depth),
+              n_lost_to_SST_gate = sum(primary & !legacy),
+              fraction_valid_primary = if (n) sum(primary) / n else NA_real_,
+              n_species_valid_primary = uniqueN(d$Accepted_name[primary], na.rm = TRUE),
+              n_species_valid_SFT_Depth_only = uniqueN(d$Accepted_name[d$valid_SFT_Depth], na.rm = TRUE),
+              n_valid_legacy_SST = sum(legacy),
+              n_species_valid_legacy_SST = uniqueN(d$Accepted_name[legacy], na.rm = TRUE))
+  for (v in c(variables, "Distance_to_coast_km")) {
+    good <- is.finite(d[[v]])
+    out[[paste0("n_missing_", v)]] <- sum(!good)
+    out[[paste0("n_valid_primary_", v)]] <- sum(primary & good)
+    out[[paste0("n_valid_SFT_Depth_only_", v)]] <- sum(d$valid_SFT_Depth & good)
+    if (v %in% variables) {
+      verified <- layer_table[Variable == v, Native_status] == "verified"
+      out[[paste0("n_native_pixels_primary_", v)]] <- if (verified) {
+        uniqueN(d[[paste0(v, "_pixel")]][primary], na.rm = TRUE)
+      } else NA_integer_
+      out[[paste0("n_native_pixels_SFT_Depth_only_", v)]] <- if (verified) {
+        uniqueN(d[[paste0(v, "_pixel")]][d$valid_SFT_Depth], na.rm = TRUE)
+      } else NA_integer_
+    }
+  }
+  as.data.table(out)
+}
+make_row <- function(d, scope, group = "All", region = "All",
+                     name = NA_character_, aphia = NA_character_) {
+  cbind(data.table(Scope = scope, Group = group, Region = region,
+                   Accepted_name = name, AphiaID = as.character(aphia),
+                   Depth_limit_m = PRIMARY_DEPTH_M), count_coverage(d))
+}
+# Overall geographic coverage must count shared grid cells only once.
+geo <- unique(joined[, c("geographic_id", variables, "Distance_to_coast_km", "valid_08", "valid_SFT_Depth",
+                         paste0(variables, "_pixel")), with = FALSE], by = "geographic_id")
+geo[, Accepted_name := NA_character_]
+coverage_rows <- list(make_row(geo, "geographic_grid"), make_row(joined, "species_cells"))
+for (g in sort(unique(joined$Group))) {
+  d <- joined[Group == g]
+  coverage_rows[[length(coverage_rows) + 1L]] <- make_row(d, "clade", g)
+  for (r in sort(unique(d$Region))) {
+    coverage_rows[[length(coverage_rows) + 1L]] <- make_row(d[Region == r], "region_clade", g, r)
+  }
+  for (sp in sort(unique(d$Accepted_name))) {
+    sd <- d[Accepted_name == sp]
+    coverage_rows[[length(coverage_rows) + 1L]] <- make_row(sd, "species", g,
+                                                           name = sp, aphia = sd$AphiaID[1L])
+  }
+}
+coverage <- rbindlist(coverage_rows, use.names = TRUE)
+coverage[Scope == "geographic_grid", c("n_species", "n_species_valid_primary", "n_species_valid_SFT_Depth_only", "n_species_valid_legacy_SST") := NA_integer_]
+sp_qc <- coverage[Scope == "species"]
+clade_qc <- coverage[Scope == "clade"]
+if (sum(sp_qc$n_units) != nrow(cells) || sum(sp_qc$n_valid_primary) != sum(joined$valid_SFT_Depth) ||
+    any(sp_qc$n_valid_primary > sp_qc$n_units) ||
+    any(coverage$n_missing_core + coverage$n_deeper_than_primary +
+          coverage$n_valid_primary != coverage$n_units) ||
+    any(coverage$n_valid_primary != coverage$n_valid_legacy_SST + coverage$n_lost_to_SST_gate) ||
+    any(sp_qc$n_units != sp_qc$n_geographic_cells)) {
+  stop("Species coverage counts do not reconcile with the input.")
+}
+
+# Preserve the original environment RDS and its metadata.
+if (!identical(tools::md5sum(fixed_inputs), fixed_md5)) stop("An input changed during 07.")
+if (grid_status == "new_extraction") {
+  dir.create(dirname(environment_file), recursive = TRUE, showWarnings = FALSE)
+  temporary <- tempfile(".env_", tmpdir = dirname(environment_file), fileext = ".rds")
+  saveRDS(env, temporary)
+  if (file.exists(environment_file) || !file.rename(temporary, environment_file)) {
+    unlink(temporary)
+    stop("Could not publish the new environment grid without overwriting an existing file.")
+  }
+  message("07 | Saved environmental grid: ", environment_file)
+}
+# Bind the extended grid to the exact archived inputs for downstream checks.
+attr(extended, "source_md5") <- c(species_cells = unname(tools::md5sum(cell_file)),
+                                  environment_grid = unname(tools::md5sum(environment_file)))
+# Retain the existing derived grid if its values and provenance agree.
+if (file.exists(extended_file)) {
+  old <- readRDS(extended_file)
+  old_dt <- copy(as.data.table(old))
+  setorder(old_dt, lon_cell, lat_cell)
+  stable_fields <- setdiff(names(extended), "Distance_to_coast_km")
+  same_values <- identical(names(old_dt), names(extended)) &&
+    nrow(old_dt) == nrow(extended) &&
+    all(vapply(stable_fields, function(v) identical(old_dt[[v]], extended[[v]]), logical(1))) &&
+    all(is.finite(old_dt$Distance_to_coast_km)) &&
+    all(abs(old_dt$Distance_to_coast_km - extended$Distance_to_coast_km) <= 1e-6)
+  coast_fields <- c("source", "archive", "archive_md5", "resolution", "level", "unit", "method", "location")
+  layer_fields <- c("Variable", "Layer_code", "Native_status", "Native_lon_resolution_deg",
+                    "Native_lat_resolution_deg", "Archive_file", "Archive_md5")
+  old_layers <- as.data.table(attr(old, "native_pixel_qc"))
+  same_provenance <- identical(attr(old, "source_md5"), attr(extended, "source_md5")) &&
+    identical(attr(old, "bio_oracle"), metadata) &&
+    identical(attr(old, "coverage_depth_m"), PRIMARY_DEPTH_M) &&
+    identical(attr(old, "coastline")[coast_fields], coast_result$metadata[coast_fields]) &&
+    all(layer_fields %in% names(old_layers)) &&
+    isTRUE(all.equal(as.data.frame(old_layers[, ..layer_fields]),
+                     as.data.frame(layer_table[, ..layer_fields]), check.attributes = FALSE))
+  if (!same_values || !same_provenance) {
+    stop("Existing extended grid differs. Archive it and review the changes before rebuilding 07-12.")
+  }
+  extended <- copy(old_dt)
+  message("07 | Existing extended grid retained: ", extended_file)
+  rm(old, old_dt)
+} else {
+  temporary <- tempfile(".extended_", tmpdir = dirname(extended_file), fileext = ".rds")
+  saveRDS(extended, temporary)
+  if (file.exists(extended_file) || !file.rename(temporary, extended_file)) {
+    unlink(temporary)
+    stop("Could not publish the extended grid.")
+  }
+}
+# Refresh diagnostic tables on every successful run.
+dir.create(dirname(coverage_file), recursive = TRUE, showWarnings = FALSE)
+fwrite(coverage, coverage_file, na = "")
+fwrite(layer_table, layer_file, na = "")
+
+message("07 | Occupied geographic cells: ", format(nrow(env), big.mark = ","))
+message("07 | Missing values in the geographic grid:")
+print(data.table(Variable = variables,
+                 n_missing = vapply(env[, ..variables], function(x) sum(!is.finite(x)), integer(1)),
+                 percent_missing = round(100 * vapply(env[, ..variables],
+                   function(x) mean(!is.finite(x)), numeric(1)), 2)))
+message("07 | Coverage under the primary SFT/depth rule:")
+print(clade_qc[, .(Group, n_species, n_units, n_valid_primary,
+                    n_species_valid_primary, n_valid_legacy_SST, n_lost_to_SST_gate)])
+message("07 | Valid 0.01-degree cells per retained species:")
+print(sp_qc[n_valid_primary > 0, .(
+  n_species = .N, median_cells = as.numeric(median(n_valid_primary)),
+  n_below_3 = sum(n_valid_primary < 3), n_below_5 = sum(n_valid_primary < 5),
+  n_below_10 = sum(n_valid_primary < 10)
+), by = Group])
+message("07 | Raster checks:")
+print(layer_table[, .(Variable, Layer_code, Native_status,
+                      Native_lon_resolution_deg, Native_lat_resolution_deg)])
+message("07 | Coverage audit: ", coverage_file)
+message("07 | Layer audit: ", layer_file)
+message("07 | Extended environmental grid: ", extended_file)
+message("07 | Coast distance (km; all occupied geographic cells):")
+print(summary(extended$Distance_to_coast_km))
+message("07 | GSHHG archive MD5: ", coast_result$metadata$archive_md5)
+
+# Spatial coverage audit (formerly script 07b).
+run_assemblage_qc <- function() {
+  occ_file <- "outputs/04_matched_occurrences_for_05.rds"
+  cell_file <- "outputs/05_matched_species_cells.rds"
+  base_env_file <- "outputs/07_environment_grid_0p01.rds"
+  env_file <- "outputs/07_environment_grid_extended_0p01.rds"
+  for (f in c(occ_file, cell_file, base_env_file, env_file)) {
+    if (!file.exists(f)) stop("Missing input: ", f)
+  }
+  RESOLUTIONS <- c(3L, 4L, 5L)
+  THRESHOLDS <- c(1L, 2L, 3L, 5L, 10L)
+  MAX_DEPTH <- PRIMARY_DEPTH_M
+  GROUPS <- c("Bivalvia", "Brachiopoda")
+  VARS <- c("SFT", "SST", "Depth", "Salinity", "Chlorophyll", "Distance_to_coast_km")
+  PIXELS <- paste0(VARS[1:5], "_pixel")
+  COR_VARS <- c(VARS, "Latitude")
+
+
+  qc_inputs <- c(occ_file, cell_file, base_env_file, env_file)
+  qc_md5 <- tools::md5sum(qc_inputs)
+  original <- readRDS(env_file)
+  expected_md5 <- c(species_cells = unname(tools::md5sum(cell_file)),
+                    environment_grid = unname(tools::md5sum(base_env_file)))
+  if (!identical(attr(original, "source_md5"), expected_md5)) {
+    stop("Extended environment grid is stale. Rerun 07.")
+  }
+  layer_qc <- as.data.table(attr(original, "native_pixel_qc"))
+  env <- as.data.table(original)
+  need <- c("lon_cell", "lat_cell", "decimalLongitude", "decimalLatitude", VARS, PIXELS)
+  if (!all(need %in% names(env)) || anyDuplicated(env, by = c("lon_cell", "lat_cell"))) {
+    stop("Invalid extended environment grid.")
+  }
+  env <- env[, ..need]
+  setnames(env, c("decimalLongitude", "decimalLatitude"), c("Longitude", "Latitude"))
+  env[, geo_id := paste(lon_cell, lat_cell, sep = ":")]
+  env[, complete_environment := Reduce(`&`, lapply(.SD, is.finite)), .SDcols = VARS]
+
+  # Use original occurrence coordinates for H3 membership, as in script 06.
+  # Environmental values remain those archived for each 0.01-degree cell.
+  occ <- as.data.table(readRDS(occ_file))
+  cells <- as.data.table(readRDS(cell_file))
+  keys <- c("Group", "Region", "Accepted_name", "lon_cell", "lat_cell")
+  required <- c(keys, "decimalLongitude", "decimalLatitude")
+  if (!all(required %in% names(occ)) ||
+      !all(c(keys, "Binary_Trait", "TCI", "TCI_score", "n_occurrences") %in% names(cells))) {
+    stop("04/05 input schema is incomplete.")
+  }
+  if (anyNA(occ[, ..required]) || any(!occ$Group %in% GROUPS) ||
+      any(!is.finite(occ$decimalLongitude) | !is.finite(occ$decimalLatitude)) ||
+      anyDuplicated(cells, by = keys) || anyNA(cells[, ..keys]) ||
+      any(!is.finite(cells$n_occurrences) | cells$n_occurrences < 1) ||
+      anyNA(cells$Binary_Trait) || any(!cells$Binary_Trait %in% c(0, 1))) {
+    stop("Invalid occurrence or species-cell input.")
+  }
+  counts <- occ[, .(n = .N), by = keys]
+  check <- merge(counts, cells[, c(keys, "n_occurrences"), with = FALSE], by = keys, all = TRUE)
+  if (anyNA(check$n) || anyNA(check$n_occurrences) || any(check$n != check$n_occurrences)) {
+    stop("04 and 05 occurrence counts disagree. Check the fixed snapshot.")
+  }
+  traits <- unique(cells[, .(Group, Accepted_name, Binary_Trait, TCI, TCI_score)])
+  if (anyDuplicated(traits, by = c("Group", "Accepted_name")) ||
+      anyNA(traits$TCI) || any(!is.finite(traits$TCI_score)) ||
+      any(traits$Binary_Trait != as.integer(traits$TCI_score > 0))) stop("Conflicting species traits.")
+  occ <- merge(occ[, ..required], traits, by = c("Group", "Accepted_name"), sort = FALSE)
+  occ <- merge(occ, env, by = c("lon_cell", "lat_cell"), all.x = TRUE, sort = FALSE)
+  if (nrow(occ) != sum(cells$n_occurrences) || anyNA(occ$geo_id)) stop("Environmental join failed.")
+  occ[, valid_core := is.finite(SFT) & is.finite(Depth) & Depth >= 0 & Depth <= MAX_DEPTH]
+  occ[, valid_legacy := valid_core & is.finite(SST)]
+
+  median_finite <- function(x) if (any(is.finite(x))) median(x[is.finite(x)]) else NA_real_
+  cor_pairs <- function(d, variables) {
+    rbindlist(lapply(combn(variables, 2L, simplify = FALSE), function(p) {
+      x <- d[[p[1L]]]; y <- d[[p[2L]]]; ok <- is.finite(x) & is.finite(y)
+      n <- sum(ok)
+      rho <- if (n >= 3L && uniqueN(x[ok]) > 1L && uniqueN(y[ok]) > 1L) {
+        stats::cor(x[ok], y[ok], method = "spearman")
+      } else NA_real_
+      data.table(variable_x = p[1L], variable_y = p[2L], n_pairs = n, spearman_rho = rho)
+    }))
+  }
+  # Summarise each variable on unique occupied geographic cells, not records or species.
+  # Pixel counts are layer-specific and stay NA when the archive cannot be verified.
+  geo_stats <- function(d, by_fields) {
+    g <- unique(d[, c(by_fields, "geo_id", "complete_environment", COR_VARS, PIXELS), with = FALSE])
+    g[, {
+      out <- list(n_geographic_cells = .N, n_complete_environment = sum(complete_environment))
+      for (v in COR_VARS) {
+        x <- get(v); x <- x[is.finite(x)]
+        out[[paste0(v, "_n_valid")]] <- length(x)
+        out[[v]] <- if (length(x)) median(x) else NA_real_
+        out[[paste0(v, "_min")]] <- if (length(x)) min(x) else NA_real_
+        out[[paste0(v, "_max")]] <- if (length(x)) max(x) else NA_real_
+        out[[paste0(v, "_IQR")]] <- if (length(x) >= 2L) IQR(x) else NA_real_
+        out[[paste0(v, "_range")]] <- if (length(x) >= 2L) diff(range(x)) else NA_real_
+        if (v %in% VARS[1:5]) {
+          status <- layer_qc$Native_status[match(v, layer_qc$Variable)]
+          out[[paste0(v, "_n_pixels")]] <- if (identical(status, "verified")) {
+            uniqueN(get(paste0(v, "_pixel")), na.rm = TRUE)
+          } else NA_integer_
+        }
+      }
+      out
+    }, by = by_fields]
+  }
+  add_context <- function(d, scope, res) {
+    d[, `:=`(Scope = scope, Resolution = res)]
+    d
+  }
+  scopes <- c("All_matched", "Core_1000m", "Legacy_1000m_SST")
+  results <- list(); coverage_rows <- list(); cor_rows <- list(); dominance_rows <- list(); heterogeneity_rows <- list()
+  for (scope in scopes) {
+    d <- switch(scope, All_matched = copy(occ),
+                Core_1000m = occ[valid_core == TRUE],
+                Legacy_1000m_SST = occ[valid_legacy == TRUE])
+    if (!nrow(d)) next
+    # Geographic and species medians support scale-specific correlation diagnostics.
+    gg <- unique(d[, c("geo_id", COR_VARS), with = FALSE])
+    cor_rows[[length(cor_rows) + 1L]] <- add_context(cor_pairs(gg, COR_VARS)[, Unit := "Geographic_grid"], scope, NA_integer_)
+    sp_geo <- unique(d[, c("Group", "Accepted_name", "geo_id", COR_VARS), with = FALSE])
+    sp <- sp_geo[, lapply(.SD, median_finite), by = .(Group, Accepted_name), .SDcols = COR_VARS]
+    cor_rows[[length(cor_rows) + 1L]] <- add_context(cor_pairs(sp, COR_VARS)[, Unit := "Species_pooled"], scope, NA_integer_)
+    for (clade in GROUPS) {
+      cor_rows[[length(cor_rows) + 1L]] <- add_context(cor_pairs(sp[Group == clade], COR_VARS)[, Unit := paste0("Species_", clade)], scope, NA_integer_)
+    }
+    for (res in RESOLUTIONS) {
+      message("07b | ", scope, " / H3 resolution ", res)
+      # Assign each raw coordinate directly at each resolution; no parent-cell approximation.
+      d[, h3 := as.character(h3jsr::point_to_cell(as.matrix(d[, .(decimalLongitude, decimalLatitude)]), res = res))]
+      if (anyNA(d$h3) || any(!nzchar(d$h3))) stop("H3 indexing failed.")
+      incidence <- unique(d[, .(h3, Group, Accepted_name, Binary_Trait, TCI, TCI_score)])
+      stats <- incidence[, .(n_species = .N, n_ornamented = sum(Binary_Trait),
+        proportion_ornamented = mean(Binary_Trait), mean_TCI = mean(TCI_score),
+        dominant_morphotype = paste(sort(names(which(table(TCI) == max(table(TCI))))), collapse = ";")), by = .(h3, Group)]
+      morphotypes <- incidence[, .(n_species = .N), by = .(h3, Group, TCI)]
+      stats <- merge(stats, d[, .(n_occurrences = .N, n_regions = uniqueN(Region),
+        Regions = paste(sort(unique(Region)), collapse = ";")), by = .(h3, Group)], by = c("h3", "Group"))
+      stats <- merge(stats, geo_stats(d, c("h3", "Group")), by = c("h3", "Group"))
+      pooled_geo <- geo_stats(d, "h3")
+      if (sum(stats$n_occurrences) != nrow(d)) stop("H3 occurrence reconciliation failed.")
+      # Quantify exact shared occupied 0.01-degree cells in paired H3 cells.
+      cross_geo <- unique(d[, .(h3, geo_id, Group, complete_environment)])
+      cross_geo <- cross_geo[, .(n_groups = uniqueN(Group), complete_environment = all(complete_environment)), by = .(h3, geo_id)]
+      shared <- cross_geo[n_groups == 2L, .(n_shared_0p01 = .N,
+        n_shared_complete_0p01 = sum(complete_environment)), by = h3]
+      # Retain group-specific environment summaries for environmental overlap checks.
+      b <- stats[Group == "Bivalvia"]; a <- stats[Group == "Brachiopoda"]
+      b[, Group := NULL]; a[, Group := NULL]
+      paired <- merge(b, a, by = "h3", suffixes = c("_Bivalvia", "_Brachiopoda"))
+      paired <- merge(paired, shared, by = "h3", all.x = TRUE)
+      paired[is.na(n_shared_0p01), `:=`(n_shared_0p01 = 0L, n_shared_complete_0p01 = 0L)]
+      # This legacy QC field uses Bivalvia minus Brachiopoda.
+      paired[, delta_prevalence := proportion_ornamented_Bivalvia - proportion_ornamented_Brachiopoda]
+      for (v in VARS) {
+        lo1 <- paired[[paste0(v, "_min_Bivalvia")]]; hi1 <- paired[[paste0(v, "_max_Bivalvia")]]
+        lo2 <- paired[[paste0(v, "_min_Brachiopoda")]]; hi2 <- paired[[paste0(v, "_max_Brachiopoda")]]
+        paired[, (paste0(v, "_range_overlap")) := pmax(lo1, lo2) <= pmin(hi1, hi2)]
+        paired[, (paste0(v, "_median_difference")) := get(paste0(v, "_Bivalvia")) - get(paste0(v, "_Brachiopoda"))]
+      }
+      split_cells <- unique(d[, .(geo_id, h3)])[, .(n_H3 = .N), by = geo_id][n_H3 > 1L]
+      for (threshold in THRESHOLDS) {
+        pair_sub <- paired[n_species_Bivalvia >= threshold & n_species_Brachiopoda >= threshold]
+        for (clade in GROUPS) {
+          z <- stats[Group == clade]
+          coverage_rows[[length(coverage_rows) + 1L]] <- data.table(
+            Scope = scope, Resolution = res, Group = clade, Min_species = threshold,
+            n_occupied_H3 = nrow(z), n_H3_meeting_threshold = sum(z$n_species >= threshold),
+            fraction_meeting_threshold = if (nrow(z)) mean(z$n_species >= threshold) else NA_real_,
+            n_single_species = sum(z$n_species == 1L), median_richness = median_finite(z$n_species),
+            mean_richness = if (nrow(z)) mean(z$n_species) else NA_real_,
+            richness_Q1 = if (nrow(z)) unname(quantile(z$n_species, .25)) else NA_real_,
+            richness_Q3 = if (nrow(z)) unname(quantile(z$n_species, .75)) else NA_real_,
+            richness_min = if (nrow(z)) min(z$n_species) else NA_real_,
+            richness_max = if (nrow(z)) max(z$n_species) else NA_real_,
+            n_paired_H3 = nrow(pair_sub), n_paired_shared_0p01 = sum(pair_sub$n_shared_0p01 > 0L),
+            n_paired_shared_complete_0p01 = sum(pair_sub$n_shared_complete_0p01 > 0L),
+            n_paired_both_complete_somewhere = sum(pair_sub$n_complete_environment_Bivalvia > 0 & pair_sub$n_complete_environment_Brachiopoda > 0),
+            n_paired_SFT_and_Depth_assessable = sum(!is.na(pair_sub$SFT_range_overlap) & !is.na(pair_sub$Depth_range_overlap)),
+            n_paired_SFT_and_Depth_range_overlap = sum(pair_sub$SFT_range_overlap & pair_sub$Depth_range_overlap, na.rm = TRUE),
+            n_geographic_cells_split_across_H3 = nrow(split_cells))
+        }
+      }
+      cor_rows[[length(cor_rows) + 1L]] <- add_context(cor_pairs(pooled_geo, COR_VARS)[, Unit := "H3_pooled"], scope, res)
+      for (clade in GROUPS) {
+        z <- stats[Group == clade]
+        cor_rows[[length(cor_rows) + 1L]] <- add_context(cor_pairs(z, COR_VARS)[, Unit := paste0("H3_", clade)], scope, res)
+        sampling <- cor_pairs(z, c("n_species", "n_occurrences", "proportion_ornamented"))
+        cor_rows[[length(cor_rows) + 1L]] <- add_context(sampling[, Unit := paste0("Sampling_", clade)], scope, res)
+      }
+      # Compare within-hex environmental heterogeneity across the three scales.
+      env_sets <- list(Pooled = pooled_geo, Bivalvia = stats[Group == "Bivalvia"],
+                       Brachiopoda = stats[Group == "Brachiopoda"])
+      for (label in names(env_sets)) {
+        z <- env_sets[[label]]
+        heterogeneity_rows[[length(heterogeneity_rows) + 1L]] <- rbindlist(lapply(COR_VARS, function(v) {
+          n <- z[[paste0(v, "_n_valid")]]
+          pixels <- if (v %in% VARS[1:5]) z[[paste0(v, "_n_pixels")]] else rep(NA_real_, nrow(z))
+          data.table(Scope = scope, Resolution = res, Group = label, Variable = v,
+            n_H3 = nrow(z), n_H3_with_values = sum(n > 0L),
+            n_H3_with_two_valid_cells = sum(n >= 2L),
+            median_valid_geographic_cells = median_finite(n),
+            median_within_H3_IQR = median_finite(z[[paste0(v, "_IQR")]]),
+            median_within_H3_range = median_finite(z[[paste0(v, "_range")]]),
+            median_native_pixels = median_finite(pixels),
+            n_H3_native_pixels_known = sum(is.finite(pixels)),
+            n_H3_at_least_two_native_pixels = if (any(is.finite(pixels))) sum(pixels >= 2L, na.rm = TRUE) else NA_integer_)
+        }))
+      }
+      # Removing each species once measures sensitivity, not grounds for exclusion.
+      infl <- merge(incidence, stats[, .(h3, Group, n_species, n_ornamented, proportion_ornamented)], by = c("h3", "Group"))
+      infl[, change := fifelse(n_species > 1L, (n_ornamented - Binary_Trait) / (n_species - 1L) - proportion_ornamented, NA_real_)]
+      totals <- stats[, .(n_clade_H3 = .N), by = Group]
+      dom <- infl[, .(n_H3_occupied = .N, n_H3_lost_if_removed = sum(n_species == 1L),
+        mean_abs_change_retained_occupied = if (any(is.finite(change))) mean(abs(change), na.rm = TRUE) else NA_real_,
+        max_abs_change_retained = if (any(is.finite(change))) max(abs(change), na.rm = TRUE) else NA_real_), by = .(Group, Accepted_name, Binary_Trait)]
+      dom <- merge(dom, totals, by = "Group")
+      dom[, occupancy_fraction := n_H3_occupied / n_clade_H3]
+      setorder(dom, Group, -occupancy_fraction)
+      dominance_rows[[length(dominance_rows) + 1L]] <- add_context(dom, scope, res)
+      results[[paste(scope, res, sep = "_")]] <- list(incidence = incidence, assemblages = stats,
+        pooled_environment = pooled_geo, paired = paired, morphotypes = morphotypes,
+        split_geographic_cells = split_cells)
+    }
+  }
+  coverage <- rbindlist(coverage_rows, fill = TRUE)
+  correlations <- rbindlist(cor_rows, fill = TRUE)
+  dominance <- rbindlist(dominance_rows, fill = TRUE)
+  heterogeneity <- rbindlist(heterogeneity_rows, fill = TRUE)
+  if (any(heterogeneity$median_within_H3_IQR > heterogeneity$median_within_H3_range + 1e-10, na.rm = TRUE)) {
+    stop("Within-H3 IQR and range checks failed.")
+  }
+  # Keep the historical filenames and bundle interface used by 09.
+  paths <- c("outputs/07b_assemblage_feasibility.rds",
+             "outputs/tables/07b_H3_coverage.csv",
+             "outputs/tables/07b_correlations.csv",
+             "outputs/tables/07b_species_occupancy_influence.csv",
+             "outputs/tables/07b_environment_heterogeneity.csv")
+  for (path in paths) dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+  stage <- tempfile("07_qc_", tmpdir = "outputs")
+  dir.create(stage)
+  on.exit(unlink(stage, recursive = TRUE), add = TRUE)
+  tmp <- file.path(stage, basename(paths))
+  saveRDS(list(results = results, coverage = coverage, correlations = correlations,
+               dominance = dominance, heterogeneity = heterogeneity, source_md5 = expected_md5,
+               occurrence_md5 = unname(qc_md5[occ_file]), extended_md5 = unname(qc_md5[env_file]),
+               H3_version = as.character(utils::packageVersion("h3jsr")),
+               depth_limit_m = MAX_DEPTH, thresholds = THRESHOLDS,
+               package_versions = setNames(vapply(c("data.table", "h3jsr"), function(x) as.character(packageVersion(x)), character(1)), c("data.table", "h3jsr")),
+               session_info = sessionInfo()), tmp[1])
+  fwrite(coverage, tmp[2], na = "")
+  fwrite(correlations, tmp[3], na = "")
+  fwrite(dominance, tmp[4], na = "")
+  fwrite(heterogeneity, tmp[5], na = "")
+  if (!identical(tools::md5sum(qc_inputs), qc_md5) || !identical(tools::md5sum(fixed_inputs), fixed_md5)) stop("An input changed during spatial QC.")
+  if (any(!file.exists(tmp)) || any(file.info(tmp)$size <= 0) ||
+      !all(file.copy(tmp, paths, overwrite = TRUE)) ||
+      !identical(unname(tools::md5sum(tmp)), unname(tools::md5sum(paths)))) {
+    stop("Spatial QC output replacement failed. Rerun 07 before proceeding.")
+  }
+  # The sampling figure is now produced by 09.
+  obsolete <- "outputs/figures/07b_sampling_relationships.png"
+  if (file.exists(obsolete) && unlink(obsolete) != 0L) warning("Could not remove obsolete 07b plot.")
+
+  message("07b | Primary H3 coverage at resolution 4 (paired counts repeated by clade):")
+  print(coverage[Scope == "Core_1000m" & Resolution == 4L, .(Scope, Resolution, Group, Min_species,
+        n_occupied_H3, n_H3_meeting_threshold, n_paired_H3, n_paired_shared_0p01)], nrows = Inf)
+  message("07b | All outputs are descriptive; no modelling or threshold selection was performed.")
+}
+
+run_assemblage_qc()
+message("07 | Environmental and spatial QC completed. Run 08 next.")
