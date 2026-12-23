@@ -1,0 +1,697 @@
+# 08 | Species-level shell ornamentation and environmental associations
+# Run from the project root after 05 and 07. Do not update archived inputs.
+
+cell_file <- "outputs/05_matched_species_cells.rds"
+environment_file <- "outputs/07_environment_grid_extended_0p01.rds"
+base_environment_file <- "outputs/07_environment_grid_0p01.rds"
+model_file <- "outputs/08_species_environment_models.rds"
+audit_file <- "outputs/tables/08_environment_model_audit.csv"
+coefficient_file <- "outputs/tables/08_glm_coefficients.csv"
+depth_file <- "outputs/tables/08_depth_sensitivity_summary.csv"
+sensitivity_file <- "outputs/tables/08_model_sensitivity_summary.csv"
+figure_file <- "outputs/figures/08_species_environment_effects.png"
+depth_figure <- "outputs/figures/08_depth_sensitivity_effects.png"
+
+PRIMARY_DEPTH_M <- 1000
+DEPTH_LIMITS <- c(500, 1000, 1500, 2000, 3000, 5000)
+MIN_CELLS <- c(3L, 5L, 10L)
+GROUPS <- c("Bivalvia", "Brachiopoda")
+PALETTE <- c(Bivalvia = "#237A4B", Brachiopoda = "#8753A1")
+MIN_NATIVE_PIXELS <- c(2L, 3L, 5L, 10L)
+REGIONS <- c("Mediterranean", "Atl-North", "Atl-South")
+MIN_SPECIES_PER_GROUP <- 8L
+MIN_OUTCOME_PER_GROUP <- 2L
+
+packages <- c("data.table", "ggplot2", "brglm2", "detectseparation")
+missing_packages <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages)) stop("Missing R packages: ", paste(missing_packages, collapse = ", "))
+suppressPackageStartupMessages(library(data.table))
+if (!all(file.exists(c(cell_file, environment_file, base_environment_file)))) stop("Run 05 and 07 first.")
+input_files <- c(cell_file, base_environment_file, environment_file)
+input_md5 <- tools::md5sum(input_files)
+message("08 | Refit all models. Outputs are replaced only after a successful run.")
+
+cells <- as.data.table(readRDS(cell_file))
+environment_input <- readRDS(environment_file)
+environment_metadata <- attr(environment_input, "bio_oracle")
+coastline_metadata <- attr(environment_input, "coastline")
+layer_qc <- as.data.table(attr(environment_input, "native_pixel_qc"))
+source_md5 <- c(species_cells = unname(tools::md5sum(cell_file)),
+                environment_grid = unname(tools::md5sum(base_environment_file)))
+if (!identical(attr(environment_input, "source_md5"), source_md5)) {
+  stop("Extended environment grid is stale. Rerun 07.")
+}
+keys <- c("Group", "Accepted_name")
+geo_keys <- c("lon_cell", "lat_cell")
+sp_cell_keys <- c(keys, geo_keys)
+traits <- c(keys, "AphiaID", "Family", "Genus", "TCI", "TCI_score", "Binary_Trait", "Ecology_status")
+required_cells <- c(traits, "Region", geo_keys, "n_occurrences")
+variables <- c("SFT", "SST", "Depth", "Salinity", "Chlorophyll")
+pixel_cols <- paste0(variables, "_pixel")
+required_env <- c(geo_keys, "decimalLongitude", "decimalLatitude", variables,
+                  "Distance_to_coast_km", pixel_cols)
+env <- as.data.table(environment_input)
+if (!all(required_cells %in% names(cells)) || !all(required_env %in% names(env))) {
+  stop("Input schema is incomplete. Check scripts 05 and 07.")
+}
+if (!nrow(cells) || !nrow(env) || anyDuplicated(cells, by = sp_cell_keys) ||
+    anyDuplicated(env, by = geo_keys)) stop("Empty or duplicated input keys.")
+if (!all(vapply(env[, ..required_env], is.numeric, logical(1))) ||
+    !all(vapply(cells[, c(geo_keys, "TCI_score", "Binary_Trait", "n_occurrences"), with = FALSE], is.numeric, logical(1))) ||
+    anyNA(cells[, c(keys, "AphiaID", "Region", geo_keys, "TCI", "TCI_score", "Binary_Trait", "Ecology_status"), with = FALSE]) ||
+    !setequal(cells$Group, GROUPS) || any(!cells$Region %in% REGIONS) ||
+    any(!cells$Binary_Trait %in% 0:1) || any(!cells$TCI_score %in% 0:3) ||
+    any(cells$Binary_Trait != as.integer(cells$TCI_score > 0)) ||
+    any(!is.finite(cells$n_occurrences) | cells$n_occurrences < 1) ||
+    any(!is.finite(env$decimalLongitude) | !is.finite(env$decimalLatitude))) {
+  stop("Invalid species identity, traits or grid fields.")
+}
+tci_map <- c(a = 0L, b = 1L, c = 1L, d = 3L, e = 2L)
+if (any(!cells$TCI %in% names(tci_map)) ||
+    any(cells$TCI_score != unname(tci_map[as.character(cells$TCI)]))) stop("TCI scores disagree with categories.")
+if (!is.list(environment_metadata) || !isTRUE(all.equal(environment_metadata$grid_resolution, 0.01)) ||
+    !is.list(coastline_metadata)) stop("Missing environmental or coastline metadata.")
+trait_master <- unique(cells[, ..traits])
+if (anyDuplicated(trait_master, by = keys) || anyDuplicated(trait_master, by = "AphiaID")) {
+  stop("Conflicting species traits or AphiaIDs.")
+}
+if (!fsetequal(unique(cells[, ..geo_keys]), env[, ..geo_keys])) stop("05/07 geographic keys differ.")
+if (!all(c("Variable", "Native_status") %in% names(layer_qc)) ||
+    anyDuplicated(layer_qc, by = "Variable") || !setequal(layer_qc$Variable, variables)) stop("Invalid native raster metadata.")
+verified <- setNames(vapply(variables, function(v) {
+  identical(layer_qc[Variable == v, Native_status], "verified")
+}, logical(1)), variables)
+if (!all(verified)) stop("Restore the verified environmental raster archives and rerun 07.")
+if (!identical(coastline_metadata$archive_md5, "cb82015f8533f9611b4adba2c404ba44")) {
+  stop("The coastline archive differs from the study snapshot.")
+}
+for (v in variables) {
+  ids <- env[[paste0(v, "_pixel")]]
+  ok <- is.finite(env[[v]])
+  if (verified[[v]] && (any(!is.finite(ids[ok]) | ids[ok] < 1 | ids[ok] != floor(ids[ok])) ||
+                       any(is.finite(ids[!ok])))) stop("Invalid verified pixel IDs for ", v)
+}
+if (!all(c("valid_SFT_Depth", "valid_08") %in% names(env)) ||
+    !identical(as.numeric(attr(environment_input, "coverage_depth_m")), as.numeric(PRIMARY_DEPTH_M))) {
+  stop("Missing or incompatible 07 coverage flags.")
+}
+core <- is.finite(env$SFT) & is.finite(env$Depth) & env$Depth >= 0 & env$Depth <= PRIMARY_DEPTH_M
+if (!identical(env$valid_SFT_Depth, core) || !identical(env$valid_08, core & is.finite(env$SST))) {
+  stop("Stored 07 coverage flags disagree with environmental values.")
+}
+env <- env[, ..required_env]
+setnames(env, c("decimalLongitude", "decimalLatitude"), c("Longitude", "Latitude"))
+joined <- merge(cells, env, by = geo_keys, all.x = TRUE, sort = FALSE)
+if (nrow(joined) != nrow(cells)) stop("Environmental join changed the row count.")
+if (any(is.finite(joined$Depth) & joined$Depth < 0) ||
+    any(is.finite(joined$Chlorophyll) & joined$Chlorophyll < 0) ||
+    any(is.finite(joined$Salinity) & joined$Salinity < 0) ||
+    any(!is.finite(joined$Distance_to_coast_km) | joined$Distance_to_coast_km < 0)) {
+  stop("Invalid environmental values.")
+}
+
+valid_cells <- function(limit) {
+  joined[is.finite(SFT) & is.finite(Depth) & Depth >= 0 & Depth <= limit]
+}
+finite_median <- function(x) {
+  x <- x[is.finite(x)]
+  if (length(x)) median(x) else NA_real_
+}
+pixel_count <- function(x, ids, v) {
+  if (!verified[[v]]) return(NA_integer_)
+  uniqueN(ids[is.finite(x) & is.finite(ids)])
+}
+pixel_median <- function(x, ids, v) {
+  if (!verified[[v]]) return(NA_real_)
+  ok <- is.finite(x) & is.finite(ids)
+  finite_median(x[ok][!duplicated(ids[ok])])
+}
+
+# Give each occupied cell equal weight within a species, and each species equal weight in the GLM.
+summarise_species <- function(d) {
+  c(list(n_cells = nrow(d), n_regions = uniqueN(d$Region), n_occurrences = sum(d$n_occurrences),
+         SFT = median(d$SFT), SST = finite_median(d$SST), Depth = median(d$Depth),
+         Salinity = finite_median(d$Salinity), Chlorophyll = finite_median(d$Chlorophyll),
+         Distance_to_coast_km = finite_median(d$Distance_to_coast_km),
+         Latitude = median(d$Latitude), Longitude = median(d$Longitude),
+         n_sst_cells = sum(is.finite(d$SST)), n_salinity_cells = sum(is.finite(d$Salinity)),
+         n_chlorophyll_cells = sum(is.finite(d$Chlorophyll)),
+         n_coast_cells = sum(is.finite(d$Distance_to_coast_km))),
+    setNames(lapply(REGIONS, function(r) sum(d$Region == r)), paste0("n_cells_", REGIONS)),
+    setNames(lapply(variables, function(v) pixel_count(d[[v]], d[[paste0(v, "_pixel")]], v)),
+             paste0("n_native_pixels_", variables)),
+    setNames(lapply(variables, function(v) pixel_median(d[[v]], d[[paste0(v, "_pixel")]], v)),
+             paste0(variables, "_pixel_median")))
+}
+aggregate_species <- function(d) {
+  if (!nrow(d)) return(raw_primary[0])
+  out <- d[, summarise_species(.SD), by = traits]
+  for (r in REGIONS) {
+    out[, (paste0("fraction_cells_", r)) := get(paste0("n_cells_", r)) / n_cells]
+  }
+  setorder(out, Group, Accepted_name)
+  out
+}
+primary_cells <- valid_cells(PRIMARY_DEPTH_M)
+if (!nrow(primary_cells)) stop("No valid cells in the primary domain.")
+legacy_cells <- primary_cells[is.finite(SST)]
+raw_primary <- aggregate_species(primary_cells)
+if (!setequal(raw_primary$Group, GROUPS)) stop("One clade is absent in the primary domain.")
+
+# Use the primary means and SDs for every fit, including the depth and pixel tests.
+transform_predictors <- function(d) {
+  d <- copy(d)
+  d[, `:=`(Group = factor(Group, levels = GROUPS), logDepth = log1p(Depth),
+           logChlorophyll = log1p(Chlorophyll), logCoast = log1p(Distance_to_coast_km))]
+  d
+}
+raw_primary <- transform_predictors(raw_primary)
+scale_vars <- c("SFT", "logDepth", "SST", "Salinity", "logChlorophyll", "logCoast", "Latitude")
+center_all <- vapply(raw_primary[, ..scale_vars], function(x) mean(x[is.finite(x)]), numeric(1))
+spread_all <- vapply(raw_primary[, ..scale_vars], function(x) sd(x[is.finite(x)]), numeric(1))
+center <- center_all[c("SFT", "logDepth")]
+spread <- spread_all[c("SFT", "logDepth")]
+if (any(!is.finite(spread) | spread <= 0)) stop("Primary predictors lack variation.")
+prepare_predictors <- function(d) {
+  d <- transform_predictors(d)
+  for (v in scale_vars) {
+    z <- if (is.finite(spread_all[[v]]) && spread_all[[v]] > 0) {
+      (d[[v]] - center_all[[v]]) / spread_all[[v]]
+    } else rep(NA_real_, nrow(d))
+    d[, (paste0(v, "_z")) := z]
+  }
+  d
+}
+species <- prepare_predictors(raw_primary)
+
+# Check the old SST gate against the current core cohort.
+coverage_counts <- function(d, label) {
+  out <- d[, .(n_species_cells = .N, n_species = uniqueN(Accepted_name)), by = Group]
+  out[, cohort := label]
+  out
+}
+gate_audit <- rbindlist(list(coverage_counts(joined, "Matched"),
+  coverage_counts(primary_cells, "Primary"), coverage_counts(legacy_cells, "Legacy_SST")))
+message("08 | Environmental coverage:")
+print(gate_audit)
+message("08 | Cells lost to the former SST gate: ", nrow(primary_cells) - nrow(legacy_cells))
+matched_counts <- trait_master[, .(n_species = .N, n_ornamented = sum(Binary_Trait)), by = Group]
+reference <- data.table(Group = GROUPS, n_matched = c(35L, 43L), n_primary = c(33L, 31L),
+                        n_primary_cells = c(28178L, 2016L), n_primary_ornamented = c(25L, 13L))
+actual <- species[, .(n_primary = .N, n_primary_cells = sum(n_cells),
+                      n_primary_ornamented = sum(Binary_Trait)), by = Group]
+actual[, Group := as.character(Group)]
+actual <- merge(actual, matched_counts[, .(Group, n_matched = n_species)], by = "Group")
+setorder(actual, Group); setorder(reference, Group)
+if (!isTRUE(all.equal(as.data.frame(actual[, names(reference), with = FALSE]), as.data.frame(reference), check.attributes = FALSE)) || nrow(joined) != 34509L) {
+  print(actual)
+  stop("08 | Counts differ from the fixed study snapshot. Review 04-07 before proceeding.")
+}
+if (sum(primary_cells$n_occurrences) != 89917L || nrow(legacy_cells) != nrow(primary_cells)) {
+  stop("Primary occurrence counts or former SST gate differ from the fixed study snapshot.")
+}
+
+joined[, env_status := fcase(!is.finite(SFT) | !is.finite(Depth), "Missing_environment",
+                            Depth > PRIMARY_DEPTH_M, "Deeper_than_1000m", default = "Included")]
+audit <- joined[, .(n_species_cells = .N, n_species = uniqueN(Accepted_name)), by = .(Group, env_status)]
+setorder(audit, Group, env_status)
+species_audit <- joined[, .(n_total_cells = .N, n_valid_cells = sum(env_status == "Included"),
+  n_missing_core = sum(env_status == "Missing_environment"), n_deep_cells = sum(env_status == "Deeper_than_1000m")), by = traits]
+species_audit[, status := fcase(n_valid_cells > 0, "Included", n_deep_cells > 0, "No_valid_cells_within_depth_limit",
+                                default = "No_valid_core_environment")]
+native_status <- if (all(verified)) "Verified" else "Partly_unverified"
+message("08 | Native raster coverage: ", native_status)
+
+# Keep model failures and warnings visible; never replace the primary MLE silently.
+model_formula <- Binary_Trait ~ Group * (SFT_z + logDepth_z)
+additive_formula <- Binary_Trait ~ Group + SFT_z + logDepth_z
+fit_model <- function(d, formula = model_formula, bias_reduced = FALSE) {
+  result <- list(fit = NULL, status = "Not_fitted", warnings = character(), separation = NA)
+  counts <- d[, .(n = .N, positive = sum(Binary_Trait)), by = Group]
+  if (nrow(counts) != 2L || any(counts$n < MIN_SPECIES_PER_GROUP) ||
+      any(counts$positive < MIN_OUTCOME_PER_GROUP | counts$n - counts$positive < MIN_OUTCOME_PER_GROUP)) {
+    result$status <- "Insufficient_clade_or_outcome_coverage"
+    return(result)
+  }
+  warns <- character()
+  fit <- tryCatch(withCallingHandlers({
+    mf <- model.frame(formula, data = d, na.action = na.fail)
+    x <- model.matrix(formula, mf, contrasts.arg = list(Group = contr.treatment(GROUPS)))
+    if (qr(x)$rank < ncol(x)) {
+      result$status <- "Rank_deficient"
+      result$warnings <- warns
+      return(result)
+    }
+    if (!bias_reduced) {
+      ds <- glm(formula, data = d, family = binomial(), method = detectseparation::detect_separation,
+                contrasts = list(Group = contr.treatment(GROUPS)), na.action = na.fail)
+      separation_coef <- coef(ds)
+      if (length(separation_coef) != ncol(x) || anyNA(separation_coef)) {
+        stop("Separation diagnostic returned incomplete coefficients.")
+      }
+      result$separation <- any(is.infinite(separation_coef))
+      if (result$separation) {
+        result$status <- "Complete_or_quasi_complete_separation"
+        result$warnings <- warns
+        return(result)
+      }
+    }
+    if (bias_reduced) {
+      glm(formula, data = d, family = binomial(), method = brglm2::brglmFit,
+          contrasts = list(Group = contr.treatment(GROUPS)), na.action = na.fail,
+          control = brglm2::brglmControl(type = "AS_mean", maxit = 100))
+    } else {
+      glm(formula, data = d, family = binomial(), contrasts = list(Group = contr.treatment(GROUPS)),
+          na.action = na.fail, control = glm.control(maxit = 100))
+    }
+  }, warning = function(w) {warns <<- c(warns, conditionMessage(w)); invokeRestart("muffleWarning")}),
+  error = function(e) e)
+  result$warnings <- warns
+  if (inherits(fit, "error")) {result$status <- paste("Error:", conditionMessage(fit)); return(result)}
+  result$fit <- fit
+  b <- coef(fit); v <- tryCatch(vcov(fit), error = function(e) NA_real_)
+  if (!isTRUE(fit$converged) || fit$rank < length(b) || any(!is.finite(b)) || any(!is.finite(v))) {
+    result$status <- "Nonconverged_or_rank_deficient"
+    return(result)
+  }
+  if (isTRUE(fit$boundary) || any(abs(b) > 20) || any(sqrt(diag(v)) > 10)) {
+    result$warnings <- c(result$warnings, "Large estimates, SEs or boundary fit; inspect intervals")
+  }
+  result$status <- if (length(result$warnings)) "Fitted_with_warnings" else "Fitted"
+  result
+}
+
+usable <- function(r) r$status %in% c("Fitted", "Fitted_with_warnings")
+
+common_support <- function(d) {
+  ranges <- d[, .(SFT_lo = min(SFT), SFT_hi = max(SFT),
+                   depth_lo = min(logDepth), depth_hi = max(logDepth)), by = Group]
+  a <- c(max(ranges$SFT_lo), min(ranges$SFT_hi)); b <- c(max(ranges$depth_lo), min(ranges$depth_hi))
+  overlap <- nrow(ranges) == 2L && a[1] < a[2] && b[1] < b[2]
+  counts <- if (overlap) d[, .(n_inside = sum(SFT >= a[1] & SFT <= a[2] & logDepth >= b[1] & logDepth <= b[2])), by = Group] else NULL
+  list(SFT = a, log_depth = b, has_overlap = overlap, counts = counts, ranges = ranges)
+}
+# Contrasts use the full covariance matrix, including the interaction term.
+linear_effect <- function(fit, terms) {
+  b <- coef(fit); w <- setNames(rep(0, length(b)), names(b))
+  if (!all(names(terms) %in% names(b))) return(c(estimate = NA_real_, lower = NA_real_, upper = NA_real_, se = NA_real_))
+  w[names(terms)] <- terms; estimate <- sum(w * b)
+  se <- sqrt(max(0, drop(t(w) %*% vcov(fit) %*% w)))
+  c(estimate = estimate, lower = estimate - 1.96 * se, upper = estimate + 1.96 * se, se = se)
+}
+get_effects <- function(fit, label) {
+  rbindlist(lapply(c("SFT_z", "logDepth_z"), function(p) {
+    interaction <- paste0("GroupBrachiopoda:", p)
+    terms <- list(Bivalvia = setNames(1, p), Brachiopoda = setNames(c(1,1), c(p,interaction)),
+                  Difference = setNames(1, interaction))
+    rbindlist(lapply(names(terms), function(g) {
+      e <- linear_effect(fit, terms[[g]])
+      data.table(Model = label, Group = g, Predictor = sub("_z$", "", p),
+        estimate = unname(e["estimate"]), lower = unname(e["lower"]), upper = unname(e["upper"]),
+        se = unname(e["se"]), p_value = 2 * pnorm(-abs(unname(e["estimate"] / e["se"]))),
+        odds_ratio = exp(unname(e["estimate"])),
+        OR_lower = exp(unname(e["lower"])), OR_upper = exp(unname(e["upper"])))
+    }))
+  }))
+}
+get_coef <- function(fit, label) {
+  co <- summary(fit)$coefficients
+  b <- co[, "Estimate"]; se <- co[, "Std. Error"]
+  data.table(Model = label, term = rownames(co), estimate_log_odds = b, std_error = se,
+    z_value = co[, "z value"], p_value = co[, "Pr(>|z|)"], lower = b - 1.96*se, upper = b + 1.96*se,
+    odds_ratio = exp(b), OR_lower = exp(b - 1.96*se), OR_upper = exp(b + 1.96*se), n_species = nobs(fit))
+}
+
+# Fit predefined scenarios; do not choose the primary model using their p-values.
+scenarios <- list(); results <- list(); rows <- list(); coef_rows <- list(); effects <- list()
+run_scenario <- function(label, d, category, limit = PRIMARY_DEPTH_M, bias_reduced = FALSE,
+                         formula = model_formula, note = "", skip = NULL) {
+  d <- copy(d); setorder(d, Group, Accepted_name)
+  scenarios[[label]] <<- d
+  r <- if (is.null(skip)) fit_model(d, formula, bias_reduced) else list(fit = NULL, status = skip, warnings = character(), separation = NA)
+  results[[label]] <<- r
+  n <- function(g) sum(d$Group == g)
+  pos <- function(g) sum(d$Binary_Trait[d$Group == g])
+  overlap <- if (nrow(d)) common_support(d) else list(has_overlap = FALSE, counts = NULL)
+  inside <- function(g) if (overlap$has_overlap) sum(overlap$counts[Group == g, n_inside]) else 0L
+  joint_p <- NA_real_; joint_chisq <- NA_real_; joint_df <- NA_real_; aic <- NA_real_
+  reduced_status <- "Not_fitted"
+  if (usable(r)) {
+    coef_rows[[label]] <<- get_coef(r$fit, label)[, `:=`(
+      AIC = if (bias_reduced) NA_real_ else AIC(r$fit),
+      Estimator = if (bias_reduced) "Mean_bias_reduced" else "Maximum_likelihood")]
+    effects[[label]] <<- get_effects(r$fit, label)
+    if (!bias_reduced) {
+      aic <- AIC(r$fit)
+      reduced_formula <- update(formula, . ~ . - Group:SFT_z - Group:logDepth_z)
+      reduced <- fit_model(d, reduced_formula)
+      reduced_status <- reduced$status
+      if (usable(reduced)) {
+        test <- anova(reduced$fit, r$fit, test = "Chisq")
+        joint_p <- test[["Pr(>Chi)"]][2]; joint_chisq <- test$Deviance[2]; joint_df <- test$Df[2]
+      }
+    }
+  }
+  rows[[label]] <<- data.table(Model = label, category = category, max_depth_m = limit,
+    Estimator = if (bias_reduced) "Mean_bias_reduced" else "Maximum_likelihood",
+    formula = paste(deparse(formula), collapse = " "), separation = r$separation,
+    Bivalvia = n(GROUPS[1]), Brachiopoda = n(GROUPS[2]), Bivalvia_ornamented = pos(GROUPS[1]),
+    Brachiopoda_ornamented = pos(GROUPS[2]), n_species = nrow(d), n_species_cells = sum(d$n_cells),
+    n_common_Bivalvia = inside(GROUPS[1]), n_common_Brachiopoda = inside(GROUPS[2]),
+    fitted = usable(r), status = r$status, warnings = paste(r$warnings, collapse = "; "),
+    p_joint_interactions = joint_p, LR_chisq = joint_chisq, LR_df = joint_df, AIC = aic,
+    reduced_status = reduced_status, note = note)
+  invisible(r)
+}
+primary_result <- run_scenario("Primary", species, "Primary")
+if (!usable(primary_result)) {
+  print(rows$Primary)
+  diagnostic <- fit_model(species, bias_reduced = TRUE)
+  message("08 | Bias-reduced diagnostic: ", diagnostic$status)
+  if (usable(diagnostic)) print(get_coef(diagnostic$fit, "Bias_reduced_diagnostic"))
+  stop("Primary GLM failed. Previous outputs were not refreshed. Review the diagnostic before proceeding.")
+}
+# Same rows for the additive versus interaction comparison.
+additive <- fit_model(species, additive_formula)
+if (usable(additive)) message("08 | Joint interaction LRT p = ", signif(rows$Primary$p_joint_interactions, 4))
+run_scenario("Species_verified", species[Ecology_status == "Species_verified"], "Sensitivity")
+run_scenario("TCI_0_1", species[TCI_score <= 1], "Sensitivity", note = "Exclude TCI 2 and 3, not recode them")
+for (threshold in MIN_CELLS) run_scenario(paste0("Min_cells_", threshold), species[n_cells >= threshold], "Sensitivity")
+# The SST gate is redundant for the current snapshot; test it only if the cohort changes.
+if (nrow(legacy_cells) != nrow(primary_cells)) {
+  run_scenario("SST_gate", prepare_predictors(aggregate_species(legacy_cells)), "Sensitivity")
+}
+known_native <- is.finite(species$n_native_pixels_SFT) & is.finite(species$n_native_pixels_Depth)
+for (threshold in MIN_NATIVE_PIXELS) {
+  category <- if (threshold < 10L) "Sensitivity" else "Exploratory"
+  label <- paste0("Native_pixels_min", threshold)
+  if (all(known_native)) {
+    run_scenario(label, species[n_native_pixels_SFT >= threshold & n_native_pixels_Depth >= threshold],
+      category, note = "At least the stated number of distinct pixels in each core layer")
+  } else {
+    run_scenario(label, species, category, skip = "Incomplete_native_coverage")
+  }
+}
+if (all(known_native)) {
+  pixel_species <- copy(species)
+  pixel_species[, `:=`(SFT = SFT_pixel_median, Depth = Depth_pixel_median)]
+  run_scenario("Native_pixel_medians", prepare_predictors(pixel_species), "Sensitivity",
+    note = "One value per native pixel within each core layer; same species")
+} else {
+  run_scenario("Native_pixel_medians", species, "Sensitivity", skip = "Incomplete_native_coverage")
+}
+run_scenario("Bias_reduced", species, "Sensitivity", bias_reduced = TRUE,
+             note = "Mean bias reduction; Wald intervals; no ML LRT or AIC")
+
+# Recalculate the core medians on the same cells used by each adjusted model.
+secondary <- c(Salinity = "Salinity_z", Chlorophyll = "logChlorophyll_z",
+               Distance_to_coast_km = "logCoast_z")
+secondary_names <- c(Salinity = "Salinity", Chlorophyll = "Chlorophyll", Distance_to_coast_km = "Coast")
+secondary_comparisons <- list()
+for (v in names(secondary)) {
+  label <- secondary_names[[v]]
+  z <- secondary[[v]]
+  d <- prepare_predictors(aggregate_species(primary_cells[is.finite(get(v))]))
+  d <- d[is.finite(get(z))]
+  base <- run_scenario(paste0(label, "_baseline"), d, "Secondary",
+    note = "Same cells and species as adjusted model")
+  adj <- run_scenario(paste0(label, "_adjusted"), d, "Secondary",
+    formula = update(model_formula, paste(". ~ . +", z)), note = "One additive adjustment")
+  if (usable(base) && usable(adj)) {
+    test <- anova(base$fit, adj$fit, test = "Chisq")
+    secondary_comparisons[[label]] <- data.table(Variable = v, n_species = nrow(d),
+      n_cells = sum(d$n_cells), delta_AIC = AIC(adj$fit) - AIC(base$fit),
+      unique_deviance = test$Deviance[2], df = test$Df[2], p_LRT = test[["Pr(>Chi)"]][2])
+  } else {
+    secondary_comparisons[[label]] <- data.table(Variable = v, n_species = nrow(d),
+      n_cells = sum(d$n_cells), delta_AIC = NA_real_, unique_deviance = NA_real_, df = NA_real_, p_LRT = NA_real_)
+  }
+}
+
+# Recompute environmental medians within each predefined bathymetric domain.
+depth_models <- list(); depth_species <- list(); depth_rows <- list(); depth_effect_rows <- list()
+for (limit in DEPTH_LIMITS) {
+  tag <- as.character(limit); label <- if (limit == PRIMARY_DEPTH_M) "Primary" else paste0("Depth_", limit, "m")
+  category <- if (limit == PRIMARY_DEPTH_M) "Primary" else if (limit <= 2000) "Sensitivity" else "Exploratory"
+  if (limit != PRIMARY_DEPTH_M) {
+    d <- prepare_predictors(aggregate_species(valid_cells(limit)))
+    run_scenario(label, d, category, limit, note = "Species pool and within-domain medians may change")
+  }
+  depth_species[[tag]] <- scenarios[[label]]
+  depth_models[tag] <- list(if (usable(results[[label]])) results[[label]]$fit else NULL)
+  depth_rows[[tag]] <- copy(rows[[label]])
+  if (!is.null(effects[[label]])) {
+    depth_effect_rows[[tag]] <- copy(effects[[label]])[, `:=`(max_depth_m = limit, category = category)]
+  }
+}
+depth_summary <- rbindlist(depth_rows, fill = TRUE)
+depth_effects <- rbindlist(depth_effect_rows, fill = TRUE)
+if (!identical(depth_models[[as.character(PRIMARY_DEPTH_M)]], primary_result$fit)) stop("Primary depth reference mismatch.")
+
+# Environmental overlap, collinearity and sample coverage at the species level.
+support <- common_support(species)
+cor_vars <- c("SFT", "SST", "logDepth", "Salinity", "logChlorophyll", "logCoast", "Latitude")
+correlation <- function(d) {
+  x <- as.matrix(d[, ..cor_vars]); ok <- is.finite(x); x[!ok] <- NA_real_
+  list(spearman = suppressWarnings(cor(x, method = "spearman", use = "pairwise.complete.obs")),
+       n_pairs = crossprod(1L * ok))
+}
+correlations <- c(list(All = correlation(species)), setNames(lapply(GROUPS, function(g) correlation(species[Group == g])), GROUPS))
+environment_correlation <- correlations$All$spearman
+# The rectangular overlap is a diagnostic, not proof of joint environmental support.
+inside_hull <- function(x, y, points) {
+  if (!length(x)) return(logical())
+  points <- unique(as.matrix(points))
+  if (nrow(points) < 3L) return(rep(FALSE, length(x)))
+  ids <- chull(points); h <- points[c(ids, ids[1]), , drop = FALSE]
+  if (length(ids) < 3L) return(rep(FALSE, length(x)))
+  cross <- vapply(seq_len(nrow(h)-1L), function(i) {
+    (h[i+1,1]-h[i,1])*(y-h[i,2]) - (h[i+1,2]-h[i,2])*(x-h[i,1])
+  }, numeric(length(x)))
+  apply(matrix(cross, nrow = length(x)), 1, function(z) all(z >= -1e-8) || all(z <= 1e-8))
+}
+common_hull <- function(x, y) Reduce(`&`, lapply(GROUPS, function(g) {
+  inside_hull(x, y, species[Group == g, .(SFT_z, logDepth_z)])
+}))
+species[, in_common_hull := common_hull(SFT_z, logDepth_z)]
+support$joint_counts <- species[, .(n_inside = sum(in_common_hull)), by = Group]
+run_scenario("Common_convex_hulls", species[in_common_hull == TRUE], "Sensitivity",
+             note = "Observed species within both clades' convex hulls")
+if (support$has_overlap) {
+  d <- species[SFT >= support$SFT[1] & SFT <= support$SFT[2] & logDepth >= support$log_depth[1] & logDepth <= support$log_depth[2]]
+  run_scenario("Common_range_rectangle", d, "Sensitivity", note = "Intersection of marginal ranges only")
+}
+coverage_summary <- species[, .(n_species = .N, n_ornamented = sum(Binary_Trait), n_cells = sum(n_cells),
+    min_cells = min(n_cells), median_cells = median(n_cells), below3 = sum(n_cells < 3),
+    below5 = sum(n_cells < 5), below10 = sum(n_cells < 10),
+    native_SFT_known = sum(is.finite(n_native_pixels_SFT)), native_Depth_known = sum(is.finite(n_native_pixels_Depth)),
+    median_native_SFT = finite_median(n_native_pixels_SFT), median_native_Depth = finite_median(n_native_pixels_Depth),
+    native_SFT_below3 = if (any(is.finite(n_native_pixels_SFT))) sum(n_native_pixels_SFT < 3, na.rm = TRUE) else NA_integer_,
+    native_Depth_below3 = if (any(is.finite(n_native_pixels_Depth))) sum(n_native_pixels_Depth < 3, na.rm = TRUE) else NA_integer_), by = Group]
+
+# Taxonomic concentration and leave-one-family-out influence, not phylogenetic correction.
+family_counts <- species[, .(n_species = .N, n_ornamented = sum(Binary_Trait)), by = .(Group, Family)]
+genus_counts <- species[, .(n_species = .N, n_ornamented = sum(Binary_Trait)), by = .(Group, Genus)]
+family_deletion <- list()
+fam <- unique(species[!is.na(Family) & nzchar(trimws(Family)), .(Group, Family)])
+  for (i in seq_len(nrow(fam))) {
+    g <- as.character(fam$Group[i]); f <- fam$Family[i]
+    d <- species[!(Group == g & !is.na(Family) & Family == f)]
+    r <- fit_model(d)
+    e <- if (usable(r)) get_effects(r$fit, "Leave_one_family_out") else data.table(Group = NA_character_, Predictor = NA_character_, estimate = NA_real_, lower = NA_real_, upper = NA_real_)
+    family_deletion[[i]] <- e[, `:=`(omitted_clade = g, omitted_family = f, n_removed = nrow(species) - nrow(d), n_Bivalvia = sum(d$Group == "Bivalvia"),
+                                     n_Brachiopoda = sum(d$Group == "Brachiopoda"), status = r$status,
+                                     warnings = paste(r$warnings, collapse = "; "))]
+  }
+family_deletion <- rbindlist(family_deletion, fill = TRUE)
+fit <- primary_result$fit
+x <- model.matrix(fit)[, -1, drop = FALSE]
+scaled_x <- scale(x)
+column_vif <- vapply(seq_len(ncol(x)), function(i) {
+  r2 <- summary(lm(x[, i] ~ x[, -i, drop = FALSE]))$r.squared
+  if (is.finite(r2) && r2 < 1) 1 / (1 - r2) else Inf
+}, numeric(1))
+collinearity <- list(condition_number = kappa(scaled_x, exact = TRUE),
+  design_column_VIF = data.table(term = colnames(x), VIF = column_vif))
+influence <- data.table(Group = species$Group, Accepted_name = species$Accepted_name,
+  Binary_Trait = species$Binary_Trait, n_cells = species$n_cells,
+  cooks_distance = as.numeric(cooks.distance(fit)), leverage = as.numeric(hatvalues(fit)),
+  deviance_residual = as.numeric(residuals(fit, type = "deviance")))
+# Row-level coefficient influence is stored for review, not used to delete species.
+dfb <- tryCatch(as.data.table(dfbetas(fit)), error = function(e) NULL)
+if (!is.null(dfb) && nrow(dfb) == nrow(influence)) {
+  setnames(dfb, paste0("DFBETA_", names(dfb)))
+  influence <- cbind(influence, dfb)
+} else warning("DFBETAS unavailable; inspect influence using Cook's distance and leverage.")
+
+# Draw conditional effects only inside both clades' convex hulls.
+# Hulls are a coarse joint-support check; they do not measure local sampling density.
+pred <- data.table(); prediction_reference <- NULL
+if (support$has_overlap) {
+  # Use the common-support point nearest the pooled centre as a shared reference.
+  a <- (support$SFT - center[["SFT"]]) / spread[["SFT"]]
+  b <- (support$log_depth - center[["logDepth"]]) / spread[["logDepth"]]
+  grid <- CJ(SFT_z = seq(a[1], a[2], length.out = 151), logDepth_z = seq(b[1], b[2], length.out = 151))
+  grid <- grid[common_hull(SFT_z, logDepth_z) == TRUE]
+  if (nrow(grid)) {
+    ref <- grid[which.min(SFT_z^2 + logDepth_z^2)]
+    prediction_reference <- list(SFT = ref$SFT_z * spread[["SFT"]] + center[["SFT"]],
+      Depth = expm1(ref$logDepth_z * spread[["logDepth"]] + center[["logDepth"]]))
+    sft_grid <- data.table(SFT_z = sort(unique(c(seq(a[1], a[2], length.out = 200), ref$SFT_z))), logDepth_z = ref$logDepth_z,
+                          Predictor = "Seafloor temperature (°C)")
+    depth_grid <- data.table(SFT_z = ref$SFT_z, logDepth_z = sort(unique(c(seq(b[1], b[2], length.out = 200), ref$logDepth_z))), Predictor = "Depth (m)")
+    p <- rbindlist(list(sft_grid, depth_grid))
+    p[, supported := common_hull(SFT_z, logDepth_z)]
+    p[, segment := rleid(supported), by = Predictor]
+    p <- p[supported == TRUE]
+    p[, x := fifelse(Predictor == "Depth (m)", expm1(logDepth_z * spread[["logDepth"]] + center[["logDepth"]]),
+                      SFT_z * spread[["SFT"]] + center[["SFT"]])]
+    if (nrow(p)) {
+      pred <- rbindlist(lapply(GROUPS, function(g) copy(p)[, Group := factor(g, levels = GROUPS)]))
+      link <- predict(fit, newdata = pred, type = "link", se.fit = TRUE)
+      pred[, `:=`(estimate = plogis(link$fit), lower = plogis(link$fit - 1.96*link$se.fit), upper = plogis(link$fit + 1.96*link$se.fit))]
+    }
+  }
+}
+reference_contrast <- NULL
+if (!is.null(prediction_reference)) {
+  s <- (prediction_reference$SFT - center[["SFT"]]) / spread[["SFT"]]
+  d <- (log1p(prediction_reference$Depth) - center[["logDepth"]]) / spread[["logDepth"]]
+  e <- linear_effect(fit, c(GroupBrachiopoda = 1, "GroupBrachiopoda:SFT_z" = s,
+                            "GroupBrachiopoda:logDepth_z" = d))
+  reference_contrast <- data.table(SFT = prediction_reference$SFT, Depth = prediction_reference$Depth,
+    log_odds_difference = unname(e["estimate"]), lower = unname(e["lower"]), upper = unname(e["upper"]),
+    odds_ratio = exp(unname(e["estimate"])), OR_lower = exp(unname(e["lower"])), OR_upper = exp(unname(e["upper"])))
+}
+levels_predictor <- c("Seafloor temperature (°C)", "Depth (m)")
+observed <- rbindlist(list(species[, .(Group, Predictor = levels_predictor[1], x = SFT, observed = Binary_Trait)],
+                           species[, .(Group, Predictor = levels_predictor[2], x = Depth, observed = Binary_Trait)]))
+observed[, Predictor := factor(Predictor, levels = levels_predictor)]
+if (nrow(pred)) pred[, Predictor := factor(Predictor, levels = levels_predictor)]
+plot_theme <- ggplot2::theme_classic(base_size = 11, base_family = "sans") +
+  ggplot2::theme(legend.position = "bottom", strip.background = ggplot2::element_blank(),
+                 strip.text = ggplot2::element_text(face = "bold", hjust = 0), plot.caption = ggplot2::element_text(hjust = 0))
+panel_labels <- setNames(c("a   Seafloor temperature (°C)", "b   Depth (m)"), levels_predictor)
+fig <- ggplot2::ggplot() + ggplot2::geom_point(data = observed,
+  ggplot2::aes(x = x, y = observed, colour = Group), alpha = .55, size = 1.6,
+  position = ggplot2::position_jitter(width = 0, height = .015, seed = 1L))
+if (nrow(pred)) fig <- fig + ggplot2::geom_ribbon(data = pred,
+  ggplot2::aes(x = x, ymin = lower, ymax = upper, fill = Group, group = interaction(Group, segment)), alpha = .16) +
+  ggplot2::geom_line(data = pred, ggplot2::aes(x = x, y = estimate, colour = Group,
+      linetype = Group, group = interaction(Group, segment)), linewidth = .9)
+caption <- if (nrow(pred)) sprintf("One point per species; 95%% pointwise Wald confidence intervals.\nConditional curves restricted to shared convex hulls; reference: %.2f °C and %.1f m.",
+  prediction_reference$SFT, prediction_reference$Depth) else "One point per species. No jointly supported conditional prediction grid was found."
+fig <- fig + ggplot2::facet_wrap(~Predictor, scales = "free_x", nrow = 1, labeller = ggplot2::as_labeller(panel_labels)) +
+  ggplot2::scale_colour_manual(values = PALETTE) + ggplot2::scale_fill_manual(values = PALETTE) +
+  ggplot2::scale_linetype_manual(values = c(Bivalvia = "solid", Brachiopoda = "dashed")) +
+  ggplot2::coord_cartesian(ylim = c(-.035, 1.035)) + ggplot2::scale_y_continuous(breaks = seq(0,1,.25)) +
+  ggplot2::labs(x = NULL, y = "Probability of ornamentation", caption = caption) + plot_theme
+
+# Depth sensitivity displays clade-specific slopes and their interaction contrasts.
+depth_plot <- copy(depth_effects)
+depth_plot[, `:=`(max_depth_m = factor(max_depth_m, levels = DEPTH_LIMITS),
+                   Group = factor(Group, levels = c(GROUPS, "Difference")),
+                   Predictor = factor(Predictor, levels = c("SFT", "logDepth"), labels = c("SFT", "Log depth")))]
+effect_plot <- ggplot2::ggplot(depth_plot, ggplot2::aes(x = max_depth_m, y = estimate, ymin = lower, ymax = upper, colour = Group, shape = category)) +
+  ggplot2::geom_hline(yintercept = 0, linetype = "dashed", colour = "grey55") +
+  ggplot2::geom_pointrange(linewidth = .4) + ggplot2::facet_grid(Predictor ~ Group) +
+  ggplot2::scale_colour_manual(values = c(PALETTE, Difference = "#444444")) +
+  ggplot2::scale_shape_manual(values = c(Primary = 16, Sensitivity = 17, Exploratory = 1)) +
+  ggplot2::labs(x = "Maximum sampled seafloor depth (m)", y = "Log-odds slope or slope difference (95% CI)",
+               caption = "Fixed primary-scale SD. Depth limits may change species composition and environmental medians.") + plot_theme
+
+# Keep the existing model interface for downstream scripts and record the exact primary cell set.
+models <- lapply(results[vapply(results, usable, logical(1))], `[[`, "fit")
+coefficients <- rbindlist(coef_rows, fill = TRUE)
+all_effects <- rbindlist(effects, fill = TRUE)
+sensitivity_summary <- rbindlist(rows, fill = TRUE)
+# Keep slope estimates and intervals in the same summary table as the sample counts.
+for (g in c(GROUPS, "Difference")) {
+  for (v in c("SFT", "logDepth")) {
+    e <- all_effects[Group == g & Predictor == v]
+    idx <- match(sensitivity_summary$Model, e$Model)
+    for (stat in c("estimate", "lower", "upper", "p_value")) {
+      sensitivity_summary[, (paste(g, v, stat, sep = "_")) := e[[stat]][idx]]
+    }
+  }
+}
+primary_cell_keys <- primary_cells[, c(sp_cell_keys, "Region"), with = FALSE]
+setorder(primary_cell_keys, Group, Accepted_name, lon_cell, lat_cell)
+stopifnot(nobs(fit) == nrow(species), sum(species$n_cells) == nrow(primary_cell_keys),
+          identical(as.numeric(fit$y), as.numeric(species$Binary_Trait)),
+          identical(as.character(fit$model$Group), as.character(species$Group)),
+          identical(as.numeric(fit$model$SFT_z), as.numeric(species$SFT_z)),
+          identical(as.numeric(fit$model$logDepth_z), as.numeric(species$logDepth_z)))
+
+# Store scenario membership so excluded species can be checked without extra CSV files.
+scenario_membership <- rbindlist(lapply(names(scenarios), function(label) {
+  d <- copy(trait_master[, .(Group, Accepted_name, AphiaID, Binary_Trait)])
+  d[, `:=`(Model = label, in_model_data = AphiaID %in% scenarios[[label]]$AphiaID)]
+  d[, fitted := usable(results[[label]])]
+  d
+}))
+model_bundle <- list(species_environment = species, models = models,
+  environment_metadata = environment_metadata, coastline_metadata = coastline_metadata,
+  environment_correlation = environment_correlation, correlations = correlations,
+  centering = center, scaling = spread, optional_centering = center_all, optional_scaling = spread_all,
+  common_support = support, environmental_depth_limit_m = PRIMARY_DEPTH_M,
+  primary_environment_filter = list(require_SST = FALSE, min_depth_m = 0, max_depth_m = PRIMARY_DEPTH_M),
+  primary_valid_cells = primary_cell_keys, input_md5 = input_md5, source_md5 = source_md5,
+  gate_audit = gate_audit, reference_counts = reference, actual_counts = actual,
+  coverage_summary = coverage_summary, species_audit = species_audit,
+  native_status = native_status, native_layer_qc = layer_qc, environment_audit = audit,
+  coefficients = coefficients, effects = all_effects, sensitivity_summary = sensitivity_summary,
+  sensitivity_species = scenarios, scenario_membership = scenario_membership,
+  secondary_comparisons = rbindlist(secondary_comparisons, fill = TRUE),
+  family_counts = family_counts, genus_counts = genus_counts, family_deletion = family_deletion,
+  influence = influence, collinearity = collinearity, primary_additive = additive$fit,
+  predictions = pred, prediction_reference = prediction_reference, reference_contrast = reference_contrast,
+  depth_sensitivity = list(limits_m = DEPTH_LIMITS, models = depth_models, species = depth_species,
+                           summary = depth_summary, effects = depth_effects),
+  settings = list(min_cells = MIN_CELLS, min_native_pixels = MIN_NATIVE_PIXELS,
+                  min_species_per_group = MIN_SPECIES_PER_GROUP, min_outcome_per_group = MIN_OUTCOME_PER_GROUP,
+                  primary_formula = model_formula),
+  package_versions = setNames(vapply(packages, function(p) as.character(packageVersion(p)), character(1)), packages),
+  session_info = sessionInfo())
+
+# Stage all outputs first; overwrite only the files owned by this script.
+publish_outputs <- function() {
+  paths <- c(model_file, audit_file, coefficient_file, depth_file, sensitivity_file, figure_file, depth_figure)
+  for (path in paths) dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+  stage <- tempfile("08_stage_", tmpdir = "outputs")
+  dir.create(stage)
+  on.exit(unlink(stage, recursive = TRUE), add = TRUE)
+  tmp <- file.path(stage, basename(paths))
+  saveRDS(model_bundle, tmp[1])
+  fwrite(audit, tmp[2], na = "")
+  fwrite(coefficients, tmp[3], na = "")
+  fwrite(depth_summary, tmp[4], na = "")
+  fwrite(sensitivity_summary, tmp[5], na = "")
+  ggplot2::ggsave(tmp[6], fig, width = 10, height = 4.8, dpi = 350, bg = "white")
+  ggplot2::ggsave(tmp[7], effect_plot, width = 11, height = 6, dpi = 350, bg = "white")
+  if (any(!file.exists(tmp)) || any(file.info(tmp)$size <= 0)) stop("Output staging failed.")
+  if (!identical(tools::md5sum(input_files), input_md5)) stop("An input changed during 08.")
+  if (!all(file.copy(tmp, paths, overwrite = TRUE))) stop("Output replacement failed; rerun 08 before proceeding.")
+  if (!identical(unname(tools::md5sum(tmp)), unname(tools::md5sum(paths)))) {
+    stop("Output checksum mismatch; rerun 08 before proceeding.")
+  }
+}
+publish_outputs()
+
+message("08 | Primary species composition and sampling coverage:"); print(coverage_summary)
+message("08 | Primary model:"); print(summary(fit))
+message("08 | Primary slopes and interaction contrasts (log-odds):"); print(all_effects[Model == "Primary"])
+message("08 | Species-level Spearman correlations:"); print(round(environment_correlation, 2))
+message("08 | Common environmental support:"); print(support)
+message("08 | Clade contrast at the shared reference:"); print(reference_contrast)
+message("08 | Collinearity:"); print(collinearity)
+message("08 | Same-cell secondary comparisons:"); print(model_bundle$secondary_comparisons)
+message("08 | Species without valid primary cells:")
+print(species_audit[status != "Included", .(Group, Accepted_name, n_total_cells, n_missing_core, n_deep_cells, status)], nrows = Inf)
+message("08 | Largest Cook's distances:")
+print(head(influence[order(-cooks_distance), .(Group, Accepted_name, n_cells, cooks_distance, leverage)], 10))
+message("08 | Family-deletion fit status:")
+if (nrow(family_deletion)) print(unique(family_deletion[, .(omitted_clade, omitted_family, status)])[, .N, by = status])
+message("08 | Sensitivity results:"); print(sensitivity_summary[, .(Model, category, Bivalvia, Brachiopoda, fitted, p_joint_interactions, status)], nrows = nrow(sensitivity_summary))
+message("08 | Model bundle: ", model_file)
+message("08 | Completed. Use primary_valid_cells in 09 and 10; check the 07 spatial QC in 09.")
